@@ -30,7 +30,7 @@ use crate::{
     },
     events::{CoreEvent, CoreEventSink},
     foundation::small_map_shard_amount,
-    foundation::stats::{LabelSet, LabelType, MetricName, StatsManager},
+    foundation::stats::{CounterHandle, LabelSet, LabelType, MetricName, StatsManager},
     foundation::token_bucket::{ArcByteLimiter, BucketConfig, TokenBucketManager},
     peers::{
         credential_manager::{CredentialManager, CredentialStorage},
@@ -717,6 +717,11 @@ pub(crate) trait PeerContext: Send + Sync {
 
     fn record_control_rx(&self, _network_name: &str, _bytes: u64) {}
 
+    /// Counts sends that this network's peer connections reject because
+    /// their ordinary send queue is full.
+    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
+        None
+    }
     fn recv_limiter(
         &self,
         _network_name: &str,
@@ -1008,6 +1013,12 @@ impl PeerContext for CorePeerContext {
         );
     }
 
+    fn send_queue_full_counter(&self) -> Option<CounterHandle> {
+        Some(self.stats_manager.get_counter(
+            MetricName::PeerSendQueueFull,
+            LabelSet::new().with_label_type(LabelType::NetworkName(self.network_name())),
+        ))
+    }
     fn recv_limiter(&self, network_name: &str, is_foreign_network: bool) -> Option<ArcByteLimiter> {
         let limits = self.snapshot().traffic_limits();
         let (key, bps) = if is_foreign_network && let Some(limit) = limits.foreign_relay_bps {
