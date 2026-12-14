@@ -1986,7 +1986,7 @@ pub(crate) async fn close_peer_conn(
 
 /// Server-admitted connections kept per logical peer: one default path plus room
 /// for direct or hole-punched alternatives.
-const MAX_SERVER_CONNS_PER_PEER: usize = 3;
+const MAX_SERVER_CONNS_PER_PEER: usize = 10;
 
 pub(crate) struct PeerConnectionAdmission {
     my_peer_id: PeerId,
