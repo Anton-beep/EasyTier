@@ -1481,7 +1481,6 @@ impl PeerConn {
 
     /// Latest coherent probe sample published by the ping task, if this
     /// connection has measured an RTT. A new connection starts empty.
-    #[allow(dead_code)] // Consumed by tunnel selection in the next task.
     pub(crate) fn quality_sample(&self) -> Option<LinkSample> {
         self.published_quality_sample
             .load_full()
@@ -1495,6 +1494,17 @@ impl PeerConn {
         // injected RTT with loss unknown rather than measured zero.
         let sample = LinkSample::from_window_snapshots(self.latency_stats.snapshot(), (0, 0));
         self.published_quality_sample.store(sample.map(Arc::new));
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_quality_sample_for_test(&self) {
+        self.published_quality_sample.store(None);
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_quality_sample_for_test(&self, rtt_us: u64, loss_bps: Option<u32>) {
+        self.published_quality_sample
+            .store(Some(Arc::new(LinkSample { rtt_us, loss_bps })));
     }
 
     pub fn get_stats(&self) -> PeerConnStats {

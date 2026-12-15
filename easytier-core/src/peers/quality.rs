@@ -4,15 +4,12 @@ use easytier_proto::common::Flags;
 pub(crate) const MIN_PROBE_ATTEMPTS_FOR_LOSS: u32 = 20;
 
 /// Scoring profile for quality-first routing, resolved from instance flags.
-// Consumed by tunnel selection in the next task.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct QualityProfile {
     pub weight: u32,
     pub hop_penalty: u32,
 }
 
-#[allow(dead_code)] // Consumed by tunnel selection in the next task.
 impl QualityProfile {
     /// Builds the profile from resolved flags (`Flags::defaults()` patched by
     /// configuration, never raw protobuf zero values). Disabled quality
@@ -73,7 +70,6 @@ impl LinkSample {
     }
 
     /// Whole milliseconds for scoring, floored at 1 ms for a measured RTT.
-    #[allow(dead_code)] // Consumed with score() by tunnel selection.
     pub(crate) fn rtt_ms(&self) -> u32 {
         let rtt_ms = self.rtt_us / 1000;
         u32::try_from(rtt_ms.clamp(1, u64::from(u32::MAX))).unwrap_or(u32::MAX)

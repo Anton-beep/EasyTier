@@ -22,6 +22,7 @@ use super::{
 use crate::peers::{
     PacketRecvChan,
     context::{ArcPeerContext, PeerEvent},
+    quality::{LinkSample, QualityProfile},
     util::shrink_dashmap,
 };
 use crate::{
@@ -35,6 +36,211 @@ use tokio_util::task::AbortOnDropHandle;
 
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
+
+/// Quality hold state guarded by `Peer::default_conn_update_lock`, the
+/// existing selection lock.
+#[derive(Default)]
+struct QualitySelectionState {
+    incumbent_id: Option<PeerConnId>,
+    pending_challenger_id: Option<PeerConnId>,
+    pending_streak: u32,
+}
+
+struct RankedMeasuredConn {
+    conn: ArcPeerConn,
+    sample: LinkSample,
+    score: u64,
+}
+
+/// Rank live connections for quality mode: measured links by
+/// `(score, raw RTT, UUID)` first, then the legacy unmeasured startup
+/// classes (with the UUID as a stable final tie-break).
+fn rank_quality_conns(
+    conns: &ConnMap,
+    profile: QualityProfile,
+) -> (Option<RankedMeasuredConn>, Option<ArcPeerConn>) {
+    let mut best_measured: Option<RankedMeasuredConn> = None;
+    let mut best_unmeasured: Option<(u8, PeerConnId, ArcPeerConn)> = None;
+    for entry in conns.iter() {
+        let conn = entry.value();
+        if conn.is_closed() {
+            continue;
+        }
+        match conn.quality_sample() {
+            Some(sample) => {
+                let ranked = RankedMeasuredConn {
+                    conn: conn.clone(),
+                    sample,
+                    score: profile.score(sample.rtt_ms(), sample.loss_bps),
+                };
+                let better = match &best_measured {
+                    None => true,
+                    Some(best) => {
+                        (
+                            ranked.score,
+                            ranked.sample.rtt_us,
+                            ranked.conn.get_conn_id(),
+                        ) < (best.score, best.sample.rtt_us, best.conn.get_conn_id())
+                    }
+                };
+                if better {
+                    best_measured = Some(ranked);
+                }
+            }
+            None => {
+                let key = (conn_selection_key(conn).0, conn.get_conn_id());
+                let better = match &best_unmeasured {
+                    None => true,
+                    Some(best) => key < (best.0, best.1),
+                };
+                if better {
+                    best_unmeasured = Some((key.0, key.1, conn.clone()));
+                }
+            }
+        }
+    }
+    (best_measured, best_unmeasured.map(|(_, _, conn)| conn))
+}
+
+fn live_incumbent(
+    conns: &ConnMap,
+    default_conn: &Arc<ArcSwapOption<PeerConn>>,
+    state: &QualitySelectionState,
+) -> Option<ArcPeerConn> {
+    if let Some(conn) = default_conn.load_full().filter(|conn| !conn.is_closed()) {
+        return Some(conn);
+    }
+    state
+        .incumbent_id
+        .and_then(|conn_id| conns.get(&conn_id).map(|conn| conn.value().clone()))
+        .filter(|conn| !conn.is_closed())
+}
+
+fn clear_quality_pending(state: &mut QualitySelectionState) {
+    state.pending_challenger_id = None;
+    state.pending_streak = 0;
+}
+
+/// One quality-mode hold evaluation. The incumbent cache is never cleared
+/// before comparing: a challenger must be at least 10% cheaper
+/// (`10 * challenger <= 9 * incumbent`) at two consecutive evaluations to
+/// displace a measured incumbent. A measured candidate supersedes an
+/// unmeasured incumbent immediately, and closure of the incumbent triggers
+/// immediate reselection. Caller must hold the selection lock (`state`).
+fn evaluate_quality_selection(
+    state: &mut QualitySelectionState,
+    conns: &ConnMap,
+    default_conn: &Arc<ArcSwapOption<PeerConn>>,
+    profile: QualityProfile,
+) {
+    let (best_measured, best_unmeasured) = rank_quality_conns(conns, profile);
+    let Some(incumbent) = live_incumbent(conns, default_conn, state) else {
+        let selected = best_measured.map(|best| best.conn).or(best_unmeasured);
+        if let Some(conn) = selected {
+            state.incumbent_id = Some(conn.get_conn_id());
+            clear_quality_pending(state);
+            default_conn.store(Some(conn));
+        } else {
+            state.incumbent_id = None;
+            clear_quality_pending(state);
+        }
+        return;
+    };
+
+    let incumbent_id = incumbent.get_conn_id();
+    let same_incumbent = state.incumbent_id == Some(incumbent_id);
+    state.incumbent_id = Some(incumbent_id);
+
+    let Some(incumbent_sample) = incumbent.quality_sample() else {
+        if let Some(best) = best_measured.filter(|best| best.conn.get_conn_id() != incumbent_id) {
+            state.incumbent_id = Some(best.conn.get_conn_id());
+            clear_quality_pending(state);
+            default_conn.store(Some(best.conn));
+        } else {
+            clear_quality_pending(state);
+            default_conn.store(Some(incumbent));
+        }
+        return;
+    };
+
+    let incumbent_score = profile.score(incumbent_sample.rtt_ms(), incumbent_sample.loss_bps);
+    let challenger = best_measured.filter(|best| best.conn.get_conn_id() != incumbent_id);
+    // A closed, absent, non-qualifying, or different challenger (pending is
+    // keyed by challenger and incumbent IDs) resets the streak.
+    let qualifies = challenger.as_ref().is_some_and(|challenger| {
+        u128::from(challenger.score) * 10 <= u128::from(incumbent_score) * 9
+    });
+    if qualifies {
+        let challenger = challenger.unwrap();
+        let challenger_id = challenger.conn.get_conn_id();
+        if same_incumbent && state.pending_challenger_id == Some(challenger_id) {
+            state.pending_streak += 1;
+        } else {
+            state.pending_challenger_id = Some(challenger_id);
+            state.pending_streak = 1;
+        }
+        if state.pending_streak >= 2 {
+            state.incumbent_id = Some(challenger_id);
+            clear_quality_pending(state);
+            default_conn.store(Some(challenger.conn));
+            return;
+        }
+    } else {
+        clear_quality_pending(state);
+    }
+    default_conn.store(Some(incumbent));
+}
+
+/// One five-second maintenance tick, shared by the background timer and by
+/// tests. The scoring profile is resolved from the context flags once per
+/// tick here, never per packet.
+fn run_maintenance_tick(
+    conns: &ConnMap,
+    context: &ArcPeerContext,
+    quality_profile: &Arc<ArcSwapOption<QualityProfile>>,
+    default_conn: &Arc<ArcSwapOption<PeerConn>>,
+    selection_lock: &Arc<Mutex<QualitySelectionState>>,
+    data_active: &AtomicBool,
+) {
+    let profile = QualityProfile::from_flags(&context.flags());
+    quality_profile.store(profile.map(Arc::new));
+    let active = data_active.swap(false, Ordering::Relaxed);
+
+    if let Some(profile) = profile {
+        {
+            let mut state = selection_lock.lock();
+            evaluate_quality_selection(&mut state, conns, default_conn, profile);
+        }
+        // Fast sampling during data activity (even with a single connection),
+        // and for any link with outstanding probe loss until its window
+        // clears, so a displaced lossy link can recover. Idle healthy links
+        // return to adaptive probing.
+        for entry in conns.iter() {
+            let conn = entry.value();
+            let outstanding_loss = conn
+                .quality_sample()
+                .and_then(|sample| sample.loss_bps)
+                .is_some_and(|loss_bps| loss_bps > 0);
+            conn.fast_ping
+                .store(active || outstanding_loss, Ordering::Relaxed);
+        }
+    } else {
+        // Legacy maintenance unchanged: clear the cached default above one
+        // connection, and fast-ping only active multi-connection peers.
+        {
+            let mut state = selection_lock.lock();
+            state.incumbent_id = None;
+            clear_quality_pending(&mut state);
+        }
+        if conns.len() > 1 {
+            default_conn.store(None);
+        }
+        let fast_ping = conns.len() > 1 && active;
+        for entry in conns.iter() {
+            entry.value().fast_ping.store(fast_ping, Ordering::Relaxed);
+        }
+    }
+}
 
 fn conn_selection_key(conn: &PeerConn) -> (u8, u64) {
     let latency = conn.get_stats().latency_us;
@@ -65,7 +271,9 @@ pub struct Peer {
     shutdown_notifier: Arc<tokio::sync::Notify>,
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
-    default_conn_update_lock: Arc<Mutex<()>>,
+    quality_profile: Arc<ArcSwapOption<QualityProfile>>,
+    // The existing selection lock; also guards the quality hold state.
+    default_conn_update_lock: Arc<Mutex<QualitySelectionState>>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
@@ -88,7 +296,11 @@ impl Peer {
         let peer_public_key = Arc::new(RwLock::new(None));
         let peer_public_key_copy = peer_public_key.clone();
         let default_conn = Arc::new(ArcSwapOption::empty());
-        let default_conn_update_lock = Arc::new(Mutex::new(()));
+        // Resolve the scoring profile once from the resolved context flags;
+        // the maintenance tick refreshes it. Selection never clones flags.
+        let quality_profile = Arc::new(ArcSwapOption::empty());
+        quality_profile.store(QualityProfile::from_flags(&context.flags()).map(Arc::new));
+        let default_conn_update_lock = Arc::new(Mutex::new(QualitySelectionState::default()));
         let data_active = Arc::new(AtomicBool::new(false));
         let flow_bindings = Mutex::new(FlowBindings::default());
 
@@ -113,7 +325,13 @@ impl Peer {
                             );
 
                             let removed_conn = {
-                                let _update_guard = default_conn_update_lock_copy.lock();
+                                let mut quality_state = default_conn_update_lock_copy.lock();
+                                if quality_state.incumbent_id == Some(ret) {
+                                    quality_state.incumbent_id = None;
+                                }
+                                if quality_state.pending_challenger_id == Some(ret) {
+                                    clear_quality_pending(&mut quality_state);
+                                }
                                 let removed_conn = conns_copy.remove(&ret);
                                 if let Some((_, conn)) = removed_conn.as_ref() {
                                     let cached_conn = default_conn_copy.load();
@@ -156,17 +374,20 @@ impl Peer {
         let conns_copy = conns.clone();
         let default_conn_copy = default_conn.clone();
         let data_active_copy = data_active.clone();
+        let context_copy = context.clone();
+        let quality_profile_copy = quality_profile.clone();
+        let selection_lock_copy = default_conn_update_lock.clone();
         let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 crate::foundation::time::sleep(Duration::from_secs(5)).await;
-                if conns_copy.len() > 1 {
-                    default_conn_copy.store(None);
-                }
-                let active = data_active_copy.swap(false, Ordering::Relaxed);
-                let fast_ping = conns_copy.len() > 1 && active;
-                for conn in conns_copy.iter() {
-                    conn.fast_ping.store(fast_ping, Ordering::Relaxed);
-                }
+                run_maintenance_tick(
+                    &conns_copy,
+                    &context_copy,
+                    &quality_profile_copy,
+                    &default_conn_copy,
+                    &selection_lock_copy,
+                    &data_active_copy,
+                );
             }
         }));
 
@@ -181,6 +402,7 @@ impl Peer {
 
             shutdown_notifier,
             default_conn,
+            quality_profile,
             default_conn_update_lock,
             flow_bindings,
             data_active,
@@ -243,8 +465,62 @@ impl Peer {
         Ok(())
     }
 
+    fn quality_profile(&self) -> Option<QualityProfile> {
+        self.quality_profile.load_full().map(|profile| *profile)
+    }
+
+    /// One maintenance evaluation, shared by the five-second timer (via
+    /// `run_maintenance_tick`) and tests.
+    #[cfg(test)]
+    fn maintenance_tick(&self) {
+        run_maintenance_tick(
+            &self.conns,
+            &self.context,
+            &self.quality_profile,
+            &self.default_conn,
+            &self.default_conn_update_lock,
+            &self.data_active,
+        )
+    }
+
     fn select_conn(&self) -> Option<ArcPeerConn> {
-        let _update_guard = self.default_conn_update_lock.lock();
+        let mut quality_state = self.default_conn_update_lock.lock();
+
+        if let Some(profile) = self.quality_profile() {
+            // On-demand selection: elect when idle, replace a closed or
+            // unmeasured incumbent immediately, but never advance the hold
+            // streak on reads — only maintenance ticks count.
+            let (best_measured, best_unmeasured) = rank_quality_conns(&self.conns, profile);
+            if let Some(incumbent) = live_incumbent(&self.conns, &self.default_conn, &quality_state)
+            {
+                let incumbent_id = incumbent.get_conn_id();
+                quality_state.incumbent_id = Some(incumbent_id);
+                let measured_supersedes = incumbent.quality_sample().is_none()
+                    && best_measured
+                        .as_ref()
+                        .is_some_and(|best| best.conn.get_conn_id() != incumbent_id);
+                if measured_supersedes {
+                    let best = best_measured.unwrap();
+                    quality_state.incumbent_id = Some(best.conn.get_conn_id());
+                    clear_quality_pending(&mut quality_state);
+                    self.default_conn.store(Some(best.conn.clone()));
+                    return Some(best.conn);
+                }
+                self.default_conn.store(Some(incumbent.clone()));
+                return Some(incumbent);
+            }
+            let selected = best_measured.map(|best| best.conn).or(best_unmeasured);
+            if let Some(conn) = selected.as_ref() {
+                quality_state.incumbent_id = Some(conn.get_conn_id());
+                clear_quality_pending(&mut quality_state);
+                self.default_conn.store(Some(conn.clone()));
+            } else {
+                quality_state.incumbent_id = None;
+                clear_quality_pending(&mut quality_state);
+            }
+            return selected;
+        }
+
         if let Some(conn) = self.default_conn.load_full()
             && !conn.is_closed()
         {
@@ -264,6 +540,15 @@ impl Peer {
             self.default_conn.store(Some(conn.clone()));
         }
         selected
+    }
+
+    /// Coherent quality sample of the currently selected default connection,
+    /// selecting on demand when idle. `None` when quality routing is
+    /// disabled, no connection is live, or the selection is unmeasured.
+    #[allow(dead_code)] // Consumed by quality reporting in the next task.
+    pub(crate) fn selected_quality(&self) -> Option<LinkSample> {
+        self.quality_profile()?;
+        self.select_conn()?.quality_sample()
     }
 
     fn select_flow_conn(&self, key: FlowKey) -> Option<ArcPeerConn> {
@@ -484,6 +769,47 @@ mod tests {
     fn new_peer() -> Peer {
         let (sender, _receiver) = create_packet_recv_chan();
         Peer::new(2, sender, Arc::new(NoopPeerContext::default()))
+    }
+
+    fn quality_flags() -> crate::proto::common::Flags {
+        // Resolved defaults, not protobuf zeros: weight 2, hop penalty 5.
+        let mut flags = crate::proto::common::Flags::defaults();
+        flags.quality_first = true;
+        flags
+    }
+
+    fn new_quality_peer() -> Peer {
+        let (sender, _receiver) = create_packet_recv_chan();
+        Peer::new(
+            2,
+            sender,
+            Arc::new(NoopPeerContext::default().with_flags(quality_flags())),
+        )
+    }
+
+    fn set_quality_sample(peer: &Peer, conn_id: PeerConnId, rtt_us: u64, loss_bps: Option<u32>) {
+        peer.conns
+            .get(&conn_id)
+            .unwrap()
+            .value()
+            .record_quality_sample_for_test(rtt_us, loss_bps);
+    }
+
+    /// Healthy sample whose score is `score` under the default profile
+    /// (hop penalty 5, zero loss): RTT is `score - 5` milliseconds.
+    fn set_quality_score(peer: &Peer, conn_id: PeerConnId, score: u64) {
+        set_quality_sample(peer, conn_id, (score - 5) * 1000, Some(0));
+    }
+
+    async fn wait_until_closed(peer: &Peer, conn_id: PeerConnId) {
+        let conn = peer.conns.get(&conn_id).unwrap().value().clone();
+        crate::foundation::time::timeout(Duration::from_secs(2), async move {
+            while !conn.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -744,6 +1070,321 @@ mod tests {
                 peer.server_conn_count()
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_connection_hold() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (incumbent, _incumbent_server) = add_connection(&peer, sender.clone(), None).await;
+        set_quality_score(&peer, incumbent, 100);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+
+        let (challenger, challenger_server) = add_connection(&peer, sender.clone(), None).await;
+
+        // 90 is at least 10% cheaper than 100: held on tick one, flips on tick two.
+        set_quality_score(&peer, incumbent, 100);
+        set_quality_score(&peer, challenger, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+        // Reads do not advance the streak.
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+        assert_eq!(
+            peer.selected_quality(),
+            Some(LinkSample {
+                rtt_us: 95_000,
+                loss_bps: Some(0)
+            })
+        );
+        set_quality_score(&peer, incumbent, 100);
+        set_quality_score(&peer, challenger, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), challenger);
+        assert_eq!(
+            peer.selected_quality(),
+            Some(LinkSample {
+                rtt_us: 85_000,
+                loss_bps: Some(0)
+            })
+        );
+
+        // A 91 challenger does not qualify and resets the streak: returning
+        // to 90 needs two fresh qualifying ticks.
+        set_quality_score(&peer, incumbent, 90);
+        set_quality_score(&peer, challenger, 100);
+        peer.maintenance_tick();
+        set_quality_score(&peer, incumbent, 91);
+        set_quality_score(&peer, challenger, 100);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), challenger);
+        set_quality_score(&peer, incumbent, 90);
+        set_quality_score(&peer, challenger, 100);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), challenger);
+        set_quality_score(&peer, incumbent, 90);
+        set_quality_score(&peer, challenger, 100);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+
+        // A different challenger replaces the pending streak instead of inheriting it.
+        set_quality_score(&peer, incumbent, 100);
+        set_quality_score(&peer, challenger, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+        let (third, _third_server) = add_connection(&peer, sender.clone(), None).await;
+        set_quality_score(&peer, incumbent, 100);
+        set_quality_score(&peer, challenger, 100);
+        set_quality_score(&peer, third, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+        set_quality_score(&peer, incumbent, 100);
+        set_quality_score(&peer, challenger, 100);
+        set_quality_score(&peer, third, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), third);
+
+        // Closing the pending challenger resets the streak.
+        set_quality_score(&peer, third, 100);
+        set_quality_score(&peer, challenger, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), third);
+        drop(challenger_server);
+        wait_until_closed(&peer, challenger).await;
+        set_quality_score(&peer, third, 100);
+        set_quality_score(&peer, incumbent, 100);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), third);
+        set_quality_score(&peer, third, 100);
+        set_quality_score(&peer, incumbent, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), third);
+        set_quality_score(&peer, third, 100);
+        set_quality_score(&peer, incumbent, 90);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+    }
+
+    #[tokio::test]
+    async fn quality_initial_election_stable_ordering() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (a, _a_server) = add_connection(&peer, sender.clone(), None).await;
+        let (b, _b_server) = add_connection(&peer, sender, None).await;
+        // Equal score 15: raw RTT breaks the tie before the connection UUID.
+        set_quality_sample(&peer, a, 10_500, Some(0));
+        set_quality_sample(&peer, b, 9_500, Some(71));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), b);
+
+        // Equal score and raw RTT: the smaller UUID wins, stably across reads.
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (c, _c_server) = add_connection(&peer, sender.clone(), None).await;
+        let (d, _d_server) = add_connection(&peer, sender, None).await;
+        set_quality_sample(&peer, c, 10_000, Some(0));
+        set_quality_sample(&peer, d, 10_000, Some(0));
+        let expected = c.min(d);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), expected);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), expected);
+    }
+
+    #[tokio::test]
+    async fn quality_immediate_measured_and_closed_replacement() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (unmeasured, _unmeasured_server) = add_connection(&peer, sender.clone(), None).await;
+        // Clear synchronously so a probe sample published during the
+        // fixture awaits cannot race the assertions below.
+        peer.conns
+            .get(&unmeasured)
+            .unwrap()
+            .value()
+            .clear_quality_sample_for_test();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), unmeasured);
+        assert_eq!(peer.selected_quality(), None);
+
+        let (measured, measured_server) = add_connection(&peer, sender.clone(), None).await;
+        let (worse, _worse_server) = add_connection(&peer, sender, None).await;
+        peer.conns
+            .get(&unmeasured)
+            .unwrap()
+            .value()
+            .clear_quality_sample_for_test();
+        set_quality_sample(&peer, measured, 10_000, Some(0));
+        set_quality_score(&peer, worse, 55);
+        // Measured supersedes the unmeasured incumbent without any hold tick.
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), measured);
+        assert_eq!(
+            peer.selected_quality(),
+            Some(LinkSample {
+                rtt_us: 10_000,
+                loss_bps: Some(0)
+            })
+        );
+
+        // Closure bypasses the hold; the next measured candidate replaces the
+        // closed incumbent immediately, ahead of the unmeasured startup link.
+        drop(measured_server);
+        wait_until_closed(&peer, measured).await;
+        // Re-inject synchronously before selecting: the startup link's own
+        // probe task may have published a real ring sample while awaiting.
+        set_quality_score(&peer, worse, 55);
+        set_quality_score(&peer, unmeasured, 115);
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), worse);
+        assert_eq!(
+            peer.selected_quality(),
+            Some(LinkSample {
+                rtt_us: 50_000,
+                loss_bps: Some(0)
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn quality_flow_and_sampling() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (old, _old_server) = add_connection(&peer, sender.clone(), None).await;
+        set_quality_score(&peer, old, 50);
+        let key = flow(1234);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+
+        let (new, new_server) = add_connection(&peer, sender.clone(), None).await;
+        // The default flips to the better tunnel after two ticks, but the
+        // bound active flow stays on the old tunnel.
+        set_quality_score(&peer, old, 50);
+        set_quality_score(&peer, new, 20);
+        peer.maintenance_tick();
+        set_quality_score(&peer, old, 50);
+        set_quality_score(&peer, new, 20);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), new);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+
+        // A new bucket binds to the new default.
+        let new_key = distinct_flow(&peer, key);
+        assert_eq!(peer.select_flow_conn(new_key).unwrap().get_conn_id(), new);
+
+        // An idle bucket rebinds to the current default.
+        {
+            let mut flows = peer.flow_bindings.lock();
+            let bucket = flows.bucket(key);
+            flows.buckets.get_mut(&bucket).unwrap().last_active -= FlowBindings::IDLE_TIMEOUT;
+        }
+        set_quality_score(&peer, old, 50);
+        set_quality_score(&peer, new, 20);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), new);
+
+        // A bucket bound to a closed connection rebinds to a live one.
+        let closed_key = distinct_flow(&peer, new_key);
+        assert_eq!(
+            peer.select_flow_conn(closed_key).unwrap().get_conn_id(),
+            new
+        );
+        drop(new_server);
+        wait_until_closed(&peer, new).await;
+        set_quality_score(&peer, old, 50);
+        assert_eq!(
+            peer.select_flow_conn(closed_key).unwrap().get_conn_id(),
+            old
+        );
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), old);
+
+        // Sampling: a single active link stays fast; idle healthy returns to
+        // adaptive probing; an idle lossy link stays fast until loss clears.
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (single, _single_server) = add_connection(&peer, sender, None).await;
+        let fast_ping = |peer: &Peer, conn_id: PeerConnId| {
+            peer.conns
+                .get(&conn_id)
+                .unwrap()
+                .value()
+                .fast_ping
+                .load(Ordering::Relaxed)
+        };
+        set_quality_sample(&peer, single, 10_000, Some(0));
+        peer.data_active.store(true, Ordering::Relaxed);
+        peer.maintenance_tick();
+        assert!(fast_ping(&peer, single));
+        set_quality_sample(&peer, single, 10_000, Some(0));
+        peer.maintenance_tick();
+        assert!(!fast_ping(&peer, single));
+        set_quality_sample(&peer, single, 10_000, Some(1000));
+        peer.maintenance_tick();
+        assert!(fast_ping(&peer, single));
+        set_quality_sample(&peer, single, 10_000, Some(0));
+        peer.maintenance_tick();
+        assert!(!fast_ping(&peer, single));
+
+        // A displaced lossy link stays fast (even idle) so its window can
+        // clear; the selected healthy link returns to adaptive probing.
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (lossy, _lossy_server) = add_connection(&peer, sender.clone(), None).await;
+        let (healthy, _healthy_server) = add_connection(&peer, sender, None).await;
+        set_quality_sample(&peer, lossy, 10_000, Some(1000));
+        set_quality_sample(&peer, healthy, 50_000, Some(0));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), healthy);
+        peer.maintenance_tick();
+        assert!(fast_ping(&peer, lossy));
+        assert!(!fast_ping(&peer, healthy));
+        assert_eq!(
+            peer.selected_quality(),
+            Some(LinkSample {
+                rtt_us: 50_000,
+                loss_bps: Some(0)
+            })
+        );
+        // Recovery: once loss clears the displaced link is healthy idle again
+        // and wins the default only after the usual two qualifying ticks.
+        set_quality_sample(&peer, lossy, 10_000, Some(0));
+        set_quality_sample(&peer, healthy, 50_000, Some(0));
+        peer.maintenance_tick();
+        assert!(!fast_ping(&peer, lossy));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), healthy);
+        set_quality_sample(&peer, lossy, 10_000, Some(0));
+        set_quality_sample(&peer, healthy, 50_000, Some(0));
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), lossy);
+    }
+
+    #[tokio::test]
+    async fn quality_disabled_maintenance_preserved() {
+        let peer = new_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
+        let (new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), new);
+        assert_eq!(peer.selected_quality(), None);
+
+        // Legacy five-second maintenance still clears the cache above one
+        // connection and uses the legacy fast-ping rule.
+        peer.maintenance_tick();
+        assert!(peer.default_conn.load().is_none());
+        peer.data_active.store(true, Ordering::Relaxed);
+        peer.maintenance_tick();
+        for conn_id in [old, new] {
+            assert!(
+                peer.conns
+                    .get(&conn_id)
+                    .unwrap()
+                    .value()
+                    .fast_ping
+                    .load(Ordering::Relaxed)
+            );
+        }
+        peer.maintenance_tick();
+        for conn_id in [old, new] {
+            assert!(
+                !peer
+                    .conns
+                    .get(&conn_id)
+                    .unwrap()
+                    .value()
+                    .fast_ping
+                    .load(Ordering::Relaxed)
+            );
         }
     }
 }
