@@ -34,7 +34,7 @@ use crate::{
     foundation::task::ExternalTaskSignal,
     host::packet::{HostPacket, HostPacketSender},
     packet::{
-        CompressorAlgo, PacketType, ZCPacket,
+        CompressorAlgo, PacketType, PeerManagerHeader, ZCPacket,
         compressor::{Compressor as _, DefaultCompressor},
     },
     proto::common::{Flags, PeerFeatureFlag, StunInfo, Url as ProtoUrl},
@@ -190,6 +190,22 @@ pub(crate) fn get_next_hop_policy(is_latency_first: bool) -> NextHopPolicy {
     }
 }
 
+/// Applies the existing forwarding safeguards to a transit header:
+/// packets beyond the forward limit are dropped, packets already past
+/// two hops no longer request weighted forwarding, and the counter
+/// advances for the next hop. Returns `false` when the packet must drop.
+fn prepare_forwarded_header(hdr: &mut PeerManagerHeader) -> bool {
+    if hdr.forward_counter > 7 {
+        return false;
+    }
+    if hdr.forward_counter > 2 && hdr.is_latency_first() {
+        tracing::trace!(?hdr, "set_latency_first false because too many hop");
+        hdr.set_latency_first(false);
+    }
+    hdr.forward_counter += 1;
+    true
+}
+
 fn random_peer_id() -> PeerId {
     loop {
         let peer_id = rand::random();
@@ -221,6 +237,11 @@ impl PortablePeerManagerConfig {
     pub fn new(mut runtime: PeerRuntimeConfig) -> Self {
         let policy = &runtime.core.peer_policy;
         let traffic = &runtime.core.traffic;
+        // Fields the portable policy does not carry keep protobuf
+        // defaults, except the quality-routing values, which resolve
+        // from Flags::defaults() so a portable snapshot never carries a
+        // protobuf-zero loss weight or hop penalty.
+        let quality_defaults = Flags::defaults();
         let flags = Flags {
             enable_encryption: policy.encryption_required,
             encryption_algorithm: crate::config::EncryptionAlgorithm::default().to_string(),
@@ -232,6 +253,8 @@ impl PortablePeerManagerConfig {
             mtu: traffic.mtu.map(u32::from).unwrap_or_default(),
             instance_recv_bps_limit: traffic.instance_recv_bps_limit.unwrap_or_default(),
             foreign_relay_bps_limit: traffic.foreign_relay_bps_limit.unwrap_or_default(),
+            quality_loss_weight: quality_defaults.quality_loss_weight,
+            quality_hop_penalty: quality_defaults.quality_hop_penalty,
             ..Default::default()
         };
         runtime.feature_flags.disable_p2p = flags.disable_p2p;
@@ -2657,7 +2680,7 @@ impl PeerOutboundPacketRouter {
             return false;
         }
 
-        let next_hop_policy = get_next_hop_policy(self.context.flags().latency_first);
+        let next_hop_policy = get_next_hop_policy(self.context.packet_policy().latency_first);
         let Some(next_hop_id) = self
             .route
             .get_next_hop_with_policy(dst_peer_id, next_hop_policy)
@@ -2706,6 +2729,13 @@ impl PeerOutboundPacketRouter {
         let packet_policy = self.context.packet_policy();
         self.mark_recent_traffic_with_policy(dst_peer_id, packet_policy);
         self.check_p2p_only_before_send(dst_peer_id, packet_policy)?;
+
+        // Proxy-originated packets carry the weighted-forwarding request
+        // in the existing latency-first bit, matching NIC-originated data
+        // and the wrapped-proxy permission check above.
+        msg.mut_peer_manager_header()
+            .unwrap()
+            .set_latency_first(packet_policy.latency_first);
 
         if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
             msg.flow_key = crate::packet::flow::parse_flow_key(&msg);
@@ -3168,11 +3198,6 @@ impl PeerPacketRouter {
                 return;
             }
 
-            if hdr.forward_counter > 7 {
-                tracing::warn!(?hdr, "forward counter exceed, drop packet");
-                return;
-            }
-
             // Step 10b: credential nodes don't forward handshake packets
             if self.is_credential_node
                 && (packet_type == PacketType::HandShake as u8
@@ -3184,12 +3209,10 @@ impl PeerPacketRouter {
                 return;
             }
 
-            if hdr.forward_counter > 2 && hdr.is_latency_first() {
-                tracing::trace!(?hdr, "set_latency_first false because too many hop");
-                hdr.set_latency_first(false);
+            if !prepare_forwarded_header(hdr) {
+                tracing::warn!(?hdr, "forward counter exceed, drop packet");
+                return;
             }
-
-            hdr.forward_counter += 1;
 
             if from_peer_id == self.my_peer_id {
                 self.counters.compress_tx_bytes_before.add(buf_len as u64);
@@ -3458,11 +3481,11 @@ pub(crate) async fn try_handle_foreign_network_packet(
             .to_peer_id
             .set(to_peer_id);
 
-        // packet is generated from foreign network mgr and should be forward to other peer
-        if let Err(e) = peer_map
-            .send_msg(packet, to_peer_id, NextHopPolicy::LeastHop)
-            .await
-        {
+        // Packet is generated from the foreign network manager and should
+        // be forwarded to the other peer, keeping the weighted request
+        // carried on the foreign header when present.
+        let policy = get_next_hop_policy(packet.peer_manager_header().unwrap().is_latency_first());
+        if let Err(e) = peer_map.send_msg(packet, to_peer_id, policy).await {
             tracing::debug!(
                 ?e,
                 ?to_peer_id,
@@ -3865,6 +3888,70 @@ mod tests {
     ) -> anyhow::Result<PeerManagerCore> {
         let (packet_tx, _packet_rx) = host_packet_channel();
         PeerManagerCore::new_portable_for_test(config, packet_tx)
+    }
+
+    #[test]
+    fn quality_portable_snapshot_uses_resolved_defaults() {
+        // A portable snapshot built from a policy without quality fields
+        // must carry resolved flag defaults, never protobuf-zero quality
+        // values, in both the snapshot and the foreign defaults.
+        let config = PortablePeerManagerConfig::new(portable_runtime_config("portable-net"));
+        for flags in [
+            &config.snapshot.flags,
+            &config.foreign_context_default_flags,
+        ] {
+            assert_eq!(
+                (
+                    flags.quality_first,
+                    flags.quality_loss_weight,
+                    flags.quality_hop_penalty
+                ),
+                (false, 2, 5)
+            );
+            assert!(!flags.latency_first);
+        }
+
+        let mut runtime = portable_runtime_config("portable-net");
+        runtime.core.peer_policy.latency_first = true;
+        let config = PortablePeerManagerConfig::new(runtime);
+        assert!(config.snapshot.flags.latency_first);
+        assert_eq!(config.snapshot.flags.quality_loss_weight, 2);
+    }
+
+    #[test]
+    fn quality_forward_counter_downgrade_and_drop() {
+        fn header(counter: u8, latency_first: bool) -> PeerManagerHeader {
+            let mut packet = ZCPacket::new_with_payload(b"data");
+            packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+            let hdr = packet.mut_peer_manager_header().unwrap();
+            hdr.forward_counter = counter;
+            hdr.set_latency_first(latency_first);
+            hdr.clone()
+        }
+
+        // Within the first hops a weighted request survives forwarding.
+        let mut hdr = header(2, true);
+        assert!(prepare_forwarded_header(&mut hdr));
+        assert_eq!(hdr.forward_counter, 3);
+        assert!(hdr.is_latency_first());
+
+        // Past two hops the weighted request is downgraded to least-hop.
+        let mut hdr = header(3, true);
+        assert!(prepare_forwarded_header(&mut hdr));
+        assert_eq!(hdr.forward_counter, 4);
+        assert!(!hdr.is_latency_first());
+
+        // Least-hop packets are unaffected apart from the counter.
+        let mut hdr = header(3, false);
+        assert!(prepare_forwarded_header(&mut hdr));
+        assert_eq!(hdr.forward_counter, 4);
+        assert!(!hdr.is_latency_first());
+
+        // Beyond the forwarding limit the packet drops unchanged.
+        let mut hdr = header(8, true);
+        assert!(!prepare_forwarded_header(&mut hdr));
+        assert_eq!(hdr.forward_counter, 8);
+        assert!(hdr.is_latency_first());
     }
 
     #[tokio::test]

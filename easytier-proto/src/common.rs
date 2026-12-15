@@ -61,6 +61,14 @@ impl Flags {
             .clone()
     }
 
+    /// Whether locally originated traffic requests weighted forwarding:
+    /// quality-first or legacy latency-first, unless `p2p_only` forbids
+    /// relaying new paths. The request travels as the existing
+    /// latency-first packet bit; no new wire flag is introduced.
+    pub fn weighted_forwarding(&self) -> bool {
+        (self.quality_first || self.latency_first) && !self.p2p_only
+    }
+
     /// Applies `patch` over [`Flags::defaults`]. A field the user left out keeps
     /// its default, so nothing downstream has to decide what "unset" means.
     pub fn resolve(patch: FlagsPatch) -> Self {
@@ -670,6 +678,28 @@ mod tests {
             normalize_tunnel_url(&format!("{scheme}://[2001:db8::1]:{port}"), None).as_deref(),
             Some(expected.as_str())
         );
+    }
+
+    #[test]
+    fn quality_forwarding_policy() {
+        for quality_first in [false, true] {
+            for latency_first in [false, true] {
+                for p2p_only in [false, true] {
+                    let flags = Flags {
+                        quality_first,
+                        latency_first,
+                        p2p_only,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        flags.weighted_forwarding(),
+                        (quality_first || latency_first) && !p2p_only,
+                        "quality_first={quality_first} latency_first={latency_first} p2p_only={p2p_only}"
+                    );
+                }
+            }
+        }
+        assert!(!Flags::defaults().weighted_forwarding());
     }
 
     #[test]

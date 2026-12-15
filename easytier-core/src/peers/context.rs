@@ -146,7 +146,10 @@ impl PeerRuntimeSnapshot {
             p2p_enabled: !flags.disable_p2p,
             relay_peer_rpc: flags.relay_all_peer_rpc,
             relay_data: !flags.disable_relay_data,
-            latency_first: flags.latency_first,
+            // Portable policy has no quality fields of its own; carry the
+            // weighted-forwarding request so portable snapshots do not
+            // silently lose a quality-first-only configuration.
+            latency_first: flags.weighted_forwarding(),
             encryption_required: flags.enable_encryption,
         };
         let traffic = TrafficConfig {
@@ -532,7 +535,9 @@ impl PeerPacketPolicy {
         Self {
             disable_relay_data: flags.disable_relay_data,
             p2p_only: flags.p2p_only,
-            latency_first: flags.latency_first && !flags.p2p_only,
+            // The latency_first policy field is the packet latency-first
+            // bit: quality-first requests weighted forwarding through it.
+            latency_first: flags.weighted_forwarding(),
             disable_p2p: flags.disable_p2p,
             lazy_p2p: flags.lazy_p2p,
         }
@@ -1133,6 +1138,46 @@ pub(crate) mod tests {
             max_direct_conns_per_peer_in_foreign_network: 5,
             hmac_secret_digest: true,
         }
+    }
+
+    #[test]
+    fn quality_forwarding_policy() {
+        // All eight (quality_first, latency_first, p2p_only) combinations:
+        // weighted forwarding is requested exactly when quality-first or
+        // legacy latency-first is set and p2p_only does not forbid relaying.
+        for quality_first in [false, true] {
+            for latency_first in [false, true] {
+                for p2p_only in [false, true] {
+                    let mut flags = Flags::default();
+                    flags.quality_first = quality_first;
+                    flags.latency_first = latency_first;
+                    flags.p2p_only = p2p_only;
+                    let expected = (quality_first || latency_first) && !p2p_only;
+                    assert_eq!(flags.weighted_forwarding(), expected);
+                    assert_eq!(
+                        PeerPacketPolicy::from_flags(&flags).latency_first,
+                        expected,
+                        "quality_first={quality_first} latency_first={latency_first} p2p_only={p2p_only}"
+                    );
+                }
+            }
+        }
+
+        // Disabling quality-first restores the legacy latency-first policy,
+        // and the portable peer policy carries the weighted request so a
+        // portable snapshot does not lose it.
+        let mut flags = Flags::default();
+        flags.quality_first = true;
+        let snapshot =
+            PeerRuntimeSnapshot::from_host_input(host_snapshot_input(flags.clone(), None));
+        assert!(snapshot.runtime.core.peer_policy.latency_first);
+        flags.quality_first = false;
+        let snapshot =
+            PeerRuntimeSnapshot::from_host_input(host_snapshot_input(flags.clone(), None));
+        assert!(!snapshot.runtime.core.peer_policy.latency_first);
+        flags.latency_first = true;
+        let snapshot = PeerRuntimeSnapshot::from_host_input(host_snapshot_input(flags, None));
+        assert!(snapshot.runtime.core.peer_policy.latency_first);
     }
 
     #[test]

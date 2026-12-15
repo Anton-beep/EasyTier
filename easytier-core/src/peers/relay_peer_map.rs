@@ -111,6 +111,20 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
     }
 }
 
+/// Next-hop policy for a relay handshake packet. The request header is
+/// authoritative: a latency-first bit or any forwarding already applied
+/// keeps the reply on the weighted route (older peers do not mark
+/// latency-first handshakes, and a forwarded request must still avoid
+/// the stale direct-peer shortcut). Local relay flags never rewrite
+/// transit or handshake packets.
+fn handshake_next_hop_policy(header: &crate::packet::PeerManagerHeader) -> NextHopPolicy {
+    if header.is_latency_first() || header.forward_counter > 0 {
+        NextHopPolicy::LeastCost
+    } else {
+        NextHopPolicy::LeastHop
+    }
+}
+
 pub fn new_relay_peer_map(
     peer_map: Arc<PeerMap>,
     foreign_network_client: Option<Arc<ForeignNetworkClient>>,
@@ -565,13 +579,7 @@ impl RelayPeerMap {
         let header = msg1
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
-        let ack_policy = if header.is_latency_first() || header.forward_counter > 0 {
-            // Older peers do not mark latency-first handshakes. A forwarded
-            // request must still avoid the stale direct-peer shortcut.
-            NextHopPolicy::LeastCost
-        } else {
-            NextHopPolicy::LeastHop
-        };
+        let ack_policy = handshake_next_hop_policy(header);
 
         // Check for bidirectional handshake race condition.
         // If we are also waiting for a RelayHandshakeAck from this peer,
@@ -700,11 +708,7 @@ impl RelayPeerMap {
             .peer_manager_header()
             .ok_or_else(|| Error::RouteError(Some("packet without header".to_string())))?;
         let from_peer_id = hdr.from_peer_id.get();
-        let handshake_policy = if hdr.is_latency_first() || hdr.forward_counter > 0 {
-            NextHopPolicy::LeastCost
-        } else {
-            NextHopPolicy::LeastHop
-        };
+        let handshake_policy = handshake_next_hop_policy(hdr);
         let network = self.context.network_identity();
         let key = SessionKey::new(network.network_name.clone(), from_peer_id);
         let Some(session) = self.peer_session_store.get(&key) else {
@@ -854,8 +858,13 @@ mod tests {
     }
 
     fn relay_test_context(seed: u8) -> (ArcPeerContext, Vec<u8>) {
+        relay_test_context_with_flags(seed, Flags::default())
+    }
+
+    fn relay_test_context_with_flags(seed: u8, mut flags: Flags) -> (ArcPeerContext, Vec<u8>) {
         let private = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&private);
+        flags.encryption_algorithm = "aes-gcm".to_owned();
         let context = RelayTestContext {
             network_identity: NetworkIdentity {
                 network_name: "test".to_owned(),
@@ -867,12 +876,65 @@ mod tests {
                 local_private_key: Some(BASE64_STANDARD.encode(private.as_bytes())),
                 local_public_key: Some(BASE64_STANDARD.encode(public.as_bytes())),
             },
-            flags: Flags {
-                encryption_algorithm: "aes-gcm".to_owned(),
-                ..Default::default()
-            },
+            flags,
         };
         (Arc::new(context), public.as_bytes().to_vec())
+    }
+
+    fn quality_flags() -> Flags {
+        Flags {
+            quality_first: true,
+            quality_loss_weight: 2,
+            quality_hop_penalty: 5,
+            ..Default::default()
+        }
+    }
+
+    /// Records every packet's policy and latency-first bit, then delivers
+    /// handshake packets to the remote relay regardless of policy.
+    struct RecordingRelayTransport {
+        remote: StdMutex<Option<Weak<RelayPeerMap>>>,
+        remote_pubkey: Vec<u8>,
+        seen: StdMutex<Vec<(u8, NextHopPolicy, bool)>>,
+        /// Simulate a request that arrives unforwarded (counter 0) so the
+        /// responder's ACK policy is driven by the header bit alone.
+        zero_forward_counter: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RelayRouteTransport for RecordingRelayTransport {
+        async fn get_route_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo> {
+            Some(RoutePeerInfo {
+                peer_id,
+                noise_static_pubkey: self.remote_pubkey.clone(),
+                ..Default::default()
+            })
+        }
+
+        async fn send_msg_to_next_hop(
+            &self,
+            msg: ZCPacket,
+            _dst_peer_id: PeerId,
+            policy: NextHopPolicy,
+        ) -> Result<(), Error> {
+            let header = msg.peer_manager_header().unwrap();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((header.packet_type, policy, header.is_latency_first()));
+            let mut msg = msg;
+            if self.zero_forward_counter
+                && msg.peer_manager_header().unwrap().packet_type
+                    == PacketType::RelayHandshake as u8
+            {
+                msg.mut_peer_manager_header().unwrap().forward_counter = 0;
+            }
+            let remote = self.remote.lock().unwrap().as_ref().and_then(Weak::upgrade);
+            match remote {
+                Some(remote) => remote.handle_handshake_packet(msg).await,
+                None => Ok(()),
+            }
+        }
     }
 
     #[derive(Default)]
@@ -941,6 +1003,147 @@ mod tests {
             assert_eq!(destination, 3);
             assert!(matches!(policy, NextHopPolicy::LeastCost));
         }
+    }
+
+    #[tokio::test]
+    async fn quality_relay_handshake() {
+        // A weighted (LeastCost) request is answered over LeastCost with
+        // the latency-first bit set, even when the responder's own local
+        // flags have quality-first disabled.
+        let (context_a, pubkey_a) = relay_test_context_with_flags(1, quality_flags());
+        let (context_b, pubkey_b) = relay_test_context(2);
+        let transport_a = Arc::new(RecordingRelayTransport {
+            remote: StdMutex::new(None),
+            remote_pubkey: pubkey_b,
+            seen: StdMutex::new(Vec::new()),
+            zero_forward_counter: true,
+        });
+        let transport_b = Arc::new(RecordingRelayTransport {
+            remote: StdMutex::new(None),
+            remote_pubkey: pubkey_a,
+            seen: StdMutex::new(Vec::new()),
+            zero_forward_counter: false,
+        });
+        let relay_a = RelayPeerMap::new(
+            transport_a.clone(),
+            context_a,
+            1,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let relay_b = RelayPeerMap::new(
+            transport_b.clone(),
+            context_b.clone(),
+            2,
+            Arc::new(PeerSessionStore::new()),
+        );
+        *transport_a.remote.lock().unwrap() = Some(Arc::downgrade(&relay_b));
+        *transport_b.remote.lock().unwrap() = Some(Arc::downgrade(&relay_a));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            relay_a.handshake_session(2, NextHopPolicy::LeastCost, None),
+        )
+        .await
+        .expect("weighted relay handshake timed out")
+        .unwrap();
+        {
+            let seen_a = transport_a.seen.lock().unwrap();
+            assert_eq!(seen_a.len(), 1);
+            assert_eq!(seen_a[0].0, PacketType::RelayHandshake as u8);
+            assert!(matches!(seen_a[0].1, NextHopPolicy::LeastCost));
+            assert!(seen_a[0].2);
+        }
+        {
+            let seen_b = transport_b.seen.lock().unwrap();
+            assert_eq!(seen_b.len(), 1);
+            assert_eq!(seen_b[0].0, PacketType::RelayHandshakeAck as u8);
+            assert!(matches!(seen_b[0].1, NextHopPolicy::LeastCost));
+            assert!(seen_b[0].2);
+        }
+
+        // A least-hop request stays least-hop even when the responder has
+        // quality-first enabled locally: relay-local flags never rewrite
+        // transit packets.
+        let (context_a, pubkey_a) = relay_test_context(1);
+        let (context_b, pubkey_b) = relay_test_context_with_flags(2, quality_flags());
+        let transport_a = Arc::new(RecordingRelayTransport {
+            remote: StdMutex::new(None),
+            remote_pubkey: pubkey_b,
+            seen: StdMutex::new(Vec::new()),
+            zero_forward_counter: true,
+        });
+        let transport_b = Arc::new(RecordingRelayTransport {
+            remote: StdMutex::new(None),
+            remote_pubkey: pubkey_a,
+            seen: StdMutex::new(Vec::new()),
+            zero_forward_counter: false,
+        });
+        let relay_a = RelayPeerMap::new(
+            transport_a.clone(),
+            context_a,
+            1,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let relay_b = RelayPeerMap::new(
+            transport_b.clone(),
+            context_b.clone(),
+            2,
+            Arc::new(PeerSessionStore::new()),
+        );
+        *transport_a.remote.lock().unwrap() = Some(Arc::downgrade(&relay_b));
+        *transport_b.remote.lock().unwrap() = Some(Arc::downgrade(&relay_a));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            relay_a.handshake_session(2, NextHopPolicy::LeastHop, None),
+        )
+        .await
+        .expect("least-hop relay handshake timed out")
+        .unwrap();
+        {
+            let seen_a = transport_a.seen.lock().unwrap();
+            assert_eq!(seen_a.len(), 1);
+            assert_eq!(seen_a[0].0, PacketType::RelayHandshake as u8);
+            assert!(matches!(seen_a[0].1, NextHopPolicy::LeastHop));
+            assert!(!seen_a[0].2);
+        }
+        {
+            let seen_b = transport_b.seen.lock().unwrap();
+            assert_eq!(seen_b.len(), 1);
+            assert_eq!(seen_b[0].0, PacketType::RelayHandshakeAck as u8);
+            assert!(matches!(seen_b[0].1, NextHopPolicy::LeastHop));
+            assert!(!seen_b[0].2);
+        }
+
+        // Transit packets keep their bytes (including the liveness token)
+        // and the caller's policy under a quality-enabled relay.
+        let transport = Arc::new(ForwardedPacketTransport::default());
+        let relay = RelayPeerMap::new(
+            transport.clone(),
+            relay_test_context_with_flags(3, quality_flags()).0,
+            2,
+            Arc::new(PeerSessionStore::new()),
+        );
+        for packet_type in [PacketType::Data, PacketType::RpcReq] {
+            let mut packet = ZCPacket::new_with_payload(b"transit payload");
+            packet.fill_peer_manager_hdr(1, 3, packet_type as u8);
+            packet
+                .mut_peer_manager_header()
+                .unwrap()
+                .set_liveness_probe(0xA5);
+            let expected = packet.clone();
+            relay
+                .send_msg(packet, 3, NextHopPolicy::LeastHop)
+                .await
+                .unwrap();
+            let (forwarded, destination, policy) = transport.packets.lock().unwrap().pop().unwrap();
+            assert_eq!(forwarded.into_bytes(), expected.into_bytes());
+            assert_eq!(destination, 3);
+            assert!(matches!(policy, NextHopPolicy::LeastHop));
+        }
+        // The quality flags above must not have been consumed by the relay:
+        // the responder context still reports them for its own origination.
+        assert!(context_b.flags().quality_first);
     }
 
     #[tokio::test]

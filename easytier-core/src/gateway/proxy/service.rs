@@ -75,7 +75,7 @@ fn runtime_snapshot(
         no_tun: config.services.proxy.no_tun,
         enable_exit_node: config.services.proxy.enable_exit_node,
         smoltcp_enabled,
-        latency_first: config.peer.flags.latency_first && !config.peer.flags.p2p_only,
+        latency_first: config.peer.flags.weighted_forwarding(),
     }
 }
 
@@ -492,6 +492,32 @@ mod tests {
         let smoltcp = runtime_snapshot(&config, true);
         assert_eq!(smoltcp.local_inet, Some(smoltcp_proxy_inet()));
         assert_eq!(smoltcp.virtual_ipv4, kernel.virtual_ipv4);
+    }
+
+    #[test]
+    fn quality_proxy_snapshot_uses_weighted_forwarding() {
+        // (quality_first, latency_first, p2p_only) -> snapshot latency_first
+        for (quality_first, latency_first, p2p_only, expected) in [
+            (false, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (true, true, false, true),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, true, false),
+            (false, false, true, false),
+        ] {
+            let mut config = test_config();
+            let peer = Arc::make_mut(&mut config.peer);
+            peer.flags.quality_first = quality_first;
+            peer.flags.latency_first = latency_first;
+            peer.flags.p2p_only = p2p_only;
+            assert_eq!(
+                runtime_snapshot(&config, false).latency_first,
+                expected,
+                "quality_first={quality_first} latency_first={latency_first} p2p_only={p2p_only}"
+            );
+        }
     }
 
     #[test]

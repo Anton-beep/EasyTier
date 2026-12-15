@@ -89,6 +89,16 @@ fn build_foreign_peer_context(
 ) -> Arc<CorePeerContext> {
     let parent_context_dyn: ArcPeerContext = parent_context.clone();
     let parent_flags = parent_context_dyn.flags();
+    // Foreign defaults must never carry unresolved protobuf-zero quality
+    // values: a zero weight is outside the valid 1-100 range, so it marks
+    // the whole quality triple as unresolved and it resolves to the
+    // configured defaults instead. A valid weight leaves an explicit
+    // hop penalty of zero untouched.
+    if flags.quality_loss_weight == 0 {
+        let defaults = Flags::defaults();
+        flags.quality_loss_weight = defaults.quality_loss_weight;
+        flags.quality_hop_penalty = defaults.quality_hop_penalty;
+    }
     flags.disable_relay_kcp = !parent_flags.enable_relay_foreign_network_kcp;
     flags.disable_relay_quic = !parent_flags.enable_relay_foreign_network_quic;
     flags.socket_mark = parent_flags.socket_mark;
@@ -1321,11 +1331,14 @@ impl ForeignNetworkManager {
                 .peer_manager_header()
                 .map(|hdr| hdr.packet_type)
                 .unwrap_or(0);
+            // Keep the packet's own weighted request; control packets
+            // without the latency-first bit stay least-hop.
+            let policy = crate::peers::peer_manager::get_next_hop_policy(
+                msg.peer_manager_header()
+                    .is_some_and(|hdr| hdr.is_latency_first()),
+            );
             let msg_len = msg.buf_len() as u64;
-            let send_result = entry
-                .peer_map
-                .send_msg(msg, dst_peer_id, NextHopPolicy::LeastHop)
-                .await;
+            let send_result = entry.peer_map.send_msg(msg, dst_peer_id, policy).await;
             if send_result.is_ok() {
                 entry
                     .traffic_metrics
@@ -1546,15 +1559,17 @@ impl ForeignNetworkPacketRouter {
                     }
                 }
 
+                let policy =
+                    crate::peers::peer_manager::get_next_hop_policy(hdr.is_latency_first());
                 let gateway_peer_id = peer_map
-                    .get_gateway_peer_id(to_peer_id, NextHopPolicy::LeastHop)
+                    .get_gateway_peer_id(to_peer_id, policy.clone())
                     .await;
 
                 match gateway_peer_id {
                     Some(peer_id) if peer_map.has_peer(peer_id) => {
                         if peer_id != to_peer_id && hdr.from_peer_id.get() == my_node_id {
                             if let Err(e) = relay_peer_map
-                                .send_msg(zc_packet, to_peer_id, NextHopPolicy::LeastHop)
+                                .send_msg(zc_packet, to_peer_id, policy.clone())
                                 .await
                             {
                                 tracing::error!(
@@ -1590,6 +1605,12 @@ impl ForeignNetworkPacketRouter {
                             via_peer,
                             PacketType::ForeignNetworkPacket as u8,
                         );
+                        // Encapsulation must not lose the weighted request:
+                        // carry it on the outer header's latency-first bit.
+                        foreign_packet
+                            .mut_peer_manager_header()
+                            .unwrap()
+                            .set_latency_first(hdr.is_latency_first());
                         if let Err(e) = pm_sender.send(foreign_packet).await {
                             tracing::error!("send packet to peer with pm failed: {:?}", e);
                         } else if is_locally_originated {
@@ -1990,6 +2011,16 @@ mod tests {
         assert!(foreign.flags().disable_relay_quic);
         assert_eq!(foreign.flags().socket_mark, Some(7));
         assert_eq!(foreign.flags().mtu, 1400);
+        // Foreign defaults built from unresolved flags carry resolved
+        // quality values, never a protobuf-zero loss weight.
+        assert_eq!(
+            (
+                foreign.flags().quality_first,
+                foreign.flags().quality_loss_weight,
+                foreign.flags().quality_hop_penalty
+            ),
+            (false, 2, 5)
+        );
         assert_eq!(foreign.flags().relay_network_whitelist, "baseline");
         assert!(foreign.feature_flags().is_public_server);
         assert!(foreign.feature_flags().avoid_relay_data);
