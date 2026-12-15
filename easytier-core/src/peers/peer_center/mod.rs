@@ -9,7 +9,7 @@ pub mod instance;
 // Peer-domain only: `MapSnapshot` is exposed through the route cost
 // trait within the crate, not as public API.
 pub(crate) mod quality_updates;
-mod server;
+pub(crate) mod server;
 
 #[derive(thiserror::Error, Debug, serde::Deserialize, serde::Serialize)]
 pub enum Error {

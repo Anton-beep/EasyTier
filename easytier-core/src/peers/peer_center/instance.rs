@@ -368,6 +368,21 @@ impl PeerCenterInstance {
             .await;
     }
 
+    /// Test-only seam: apply one fetched global-map response at an
+    /// explicit instant, mirroring the periodic fetch job's handling
+    /// (observe the center, then apply) without its wall-clock cadence.
+    #[cfg(test)]
+    pub(crate) fn apply_global_map_for_test(
+        &self,
+        center: PeerId,
+        resp: &GetGlobalPeerMapResponse,
+        now: Instant,
+    ) -> bool {
+        let mut snapshot = self.map_snapshot.write().unwrap();
+        snapshot.observe_center(center, now);
+        snapshot.apply_response(center, resp, now)
+    }
+
     pub fn get_rpc_service(&self) -> PeerCenterInstanceService {
         PeerCenterInstanceService {
             map_snapshot: self.map_snapshot.clone(),

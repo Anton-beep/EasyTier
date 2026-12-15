@@ -3847,7 +3847,7 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
-    fn portable_runtime_config(network_name: &str) -> PeerRuntimeConfig {
+    pub(super) fn portable_runtime_config(network_name: &str) -> PeerRuntimeConfig {
         PeerRuntimeConfig {
             core: CoreConfig {
                 node: NodeConfig {
@@ -5194,3 +5194,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod quality_tests;

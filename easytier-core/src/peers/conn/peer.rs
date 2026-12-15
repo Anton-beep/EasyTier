@@ -542,6 +542,17 @@ impl Peer {
         selected
     }
 
+    /// Test-only injection of one probe observation on every live
+    /// connection to this peer, at the measurement boundary (the
+    /// mesh fixtures carry a single connection per neighbor).
+    #[cfg(test)]
+    pub(crate) fn inject_quality_sample_for_test(&self, rtt_us: u64, loss_bps: Option<u32>) {
+        for conn in self.conns.iter() {
+            conn.value()
+                .record_quality_sample_for_test(rtt_us, loss_bps);
+        }
+    }
+
     /// Coherent quality sample of the currently selected default connection,
     /// selecting on demand when idle. `None` when quality routing is
     /// disabled, no connection is live, or the selection is unmeasured.

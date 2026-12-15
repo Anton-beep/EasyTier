@@ -300,6 +300,12 @@ pub struct PeerConn {
 
     latency_stats: Arc<WindowLatency>,
     published_quality_sample: Arc<ArcSwapOption<LinkSample>>,
+    /// Test-only frozen measurement injected at the probe boundary.
+    /// While set it wins over samples published by the live ping task,
+    /// so an integration mesh can hold one observation stable while
+    /// real reporting, fetching and forwarding run.
+    #[cfg(test)]
+    quality_sample_override_for_test: Arc<ArcSwapOption<LinkSample>>,
     pub(super) fast_ping: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
@@ -402,6 +408,8 @@ impl PeerConn {
 
             latency_stats: Arc::new(WindowLatency::new(15)),
             published_quality_sample: Arc::new(ArcSwapOption::empty()),
+            #[cfg(test)]
+            quality_sample_override_for_test: Arc::new(ArcSwapOption::empty()),
             fast_ping: Arc::new(AtomicBool::new(false)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
@@ -1482,6 +1490,10 @@ impl PeerConn {
     /// Latest coherent probe sample published by the ping task, if this
     /// connection has measured an RTT. A new connection starts empty.
     pub(crate) fn quality_sample(&self) -> Option<LinkSample> {
+        #[cfg(test)]
+        if let Some(sample) = self.quality_sample_override_for_test.load_full() {
+            return Some(*sample);
+        }
         self.published_quality_sample
             .load_full()
             .map(|sample| *sample)
@@ -1489,6 +1501,7 @@ impl PeerConn {
 
     #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
+        self.quality_sample_override_for_test.store(None);
         self.latency_stats.record_latency(latency_us);
         // Test-only injection has no running probe window, so publish the
         // injected RTT with loss unknown rather than measured zero.
@@ -1497,19 +1510,31 @@ impl PeerConn {
     }
 
     #[cfg(test)]
-    pub(super) fn clear_quality_sample_for_test(&self) {
+    pub(crate) fn clear_quality_sample_for_test(&self) {
         self.published_quality_sample.store(None);
+        self.quality_sample_override_for_test.store(None);
     }
 
     #[cfg(test)]
-    pub(super) fn record_quality_sample_for_test(&self, rtt_us: u64, loss_bps: Option<u32>) {
-        self.published_quality_sample
-            .store(Some(Arc::new(LinkSample { rtt_us, loss_bps })));
+    pub(crate) fn record_quality_sample_for_test(&self, rtt_us: u64, loss_bps: Option<u32>) {
+        let sample = LinkSample { rtt_us, loss_bps };
+        self.published_quality_sample.store(Some(Arc::new(sample)));
+        // Freeze the injected observation against later live pings on
+        // this connection; clearing it (above) resumes live samples.
+        self.quality_sample_override_for_test
+            .store(Some(Arc::new(sample)));
     }
 
     pub fn get_stats(&self) -> PeerConnStats {
+        let mut latency_us = self.latency_stats.get_latency_us();
+        #[cfg(test)]
+        if let Some(sample) = self.quality_sample_override_for_test.load_full() {
+            // Keep the legacy whole-millisecond latency coherent with
+            // the frozen quality observation on the same connection.
+            latency_us = sample.rtt_us;
+        }
         PeerConnStats {
-            latency_us: self.latency_stats.get_latency_us(),
+            latency_us,
 
             tx_bytes: self.throughput.tx_bytes(),
             rx_bytes: self.throughput.rx_bytes(),
