@@ -36,6 +36,7 @@ use super::{
 use crate::peers::{
     PacketRecvChan, PeerConnectionOrigin, PeerPacketIngress,
     context::{ArcPeerContext, NetworkIdentity, NetworkSecretDigest},
+    quality::LinkSample,
     send_peer_packet_to_chan,
     traffic_metrics::data_packet_payload_len,
 };
@@ -298,6 +299,7 @@ pub struct PeerConn {
     ctrl_resp_sender: broadcast::Sender<ZCPacket>,
 
     latency_stats: Arc<WindowLatency>,
+    published_quality_sample: Arc<ArcSwapOption<LinkSample>>,
     pub(super) fast_ping: Arc<AtomicBool>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
@@ -399,6 +401,7 @@ impl PeerConn {
             ctrl_resp_sender: ctrl_sender,
 
             latency_stats: Arc::new(WindowLatency::new(15)),
+            published_quality_sample: Arc::new(ArcSwapOption::empty()),
             fast_ping: Arc::new(AtomicBool::new(false)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
@@ -1386,6 +1389,7 @@ impl PeerConn {
             self.ctrl_resp_sender.clone(),
             self.latency_stats.clone(),
             self.loss_rate_stats.clone(),
+            self.published_quality_sample.clone(),
             self.throughput.clone(),
             self.context.clone(),
             self.get_conn_info().network_name,
@@ -1475,9 +1479,22 @@ impl PeerConn {
         self.close_event_notifier.clone()
     }
 
+    /// Latest coherent probe sample published by the ping task, if this
+    /// connection has measured an RTT. A new connection starts empty.
+    #[allow(dead_code)] // Consumed by tunnel selection in the next task.
+    pub(crate) fn quality_sample(&self) -> Option<LinkSample> {
+        self.published_quality_sample
+            .load_full()
+            .map(|sample| *sample)
+    }
+
     #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.latency_stats.record_latency(latency_us);
+        // Test-only injection has no running probe window, so publish the
+        // injected RTT with loss unknown rather than measured zero.
+        let sample = LinkSample::from_window_snapshots(self.latency_stats.snapshot(), (0, 0));
+        self.published_quality_sample.store(sample.map(Arc::new));
     }
 
     pub fn get_stats(&self) -> PeerConnStats {
@@ -1589,5 +1606,34 @@ mod tests {
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
         }
+    }
+
+    #[tokio::test]
+    async fn quality_sample_new_connection_starts_empty() {
+        let make_conn = || {
+            let (tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+            PeerConn::new_with_peer_id_hint_and_origin(
+                1,
+                Arc::new(NoopPeerContext::default()),
+                tunnel,
+                None,
+                Arc::new(PeerSessionStore::new()),
+                PeerConnectionOrigin::Manual,
+            )
+        };
+
+        // A new connection has no measured RTT and therefore no sample;
+        // reconnecting (a fresh PeerConn) resets rather than inheriting one.
+        let conn = make_conn();
+        assert_eq!(conn.quality_sample(), None);
+        conn.record_latency_for_test(10_000);
+        assert_eq!(
+            conn.quality_sample(),
+            Some(LinkSample {
+                rtt_us: 10_000,
+                loss_bps: None,
+            })
+        );
+        assert_eq!(make_conn().quality_sample(), None);
     }
 }

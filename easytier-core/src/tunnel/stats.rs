@@ -50,6 +50,21 @@ impl WindowLatency {
         }
     }
 
+    pub fn count(&self) -> u32 {
+        self.count.load(Relaxed)
+    }
+
+    pub fn sum(&self) -> u32 {
+        self.sum.load(Relaxed)
+    }
+
+    /// Reads `(count, sum)` for this window. The single recording task reads
+    /// its snapshot immediately after recording, so the pair is coherent for
+    /// that caller; other readers already tolerate the same relaxed fields.
+    pub fn snapshot(&self) -> (u32, u32) {
+        (self.count(), self.sum())
+    }
+
     pub fn get_latency_us<T: From<u32> + std::ops::Div<Output = T>>(&self) -> T {
         let count = self.count.load(Relaxed);
         let sum = self.sum.load(Relaxed);

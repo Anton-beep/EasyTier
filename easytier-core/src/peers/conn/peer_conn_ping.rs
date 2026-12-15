@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwapOption;
 use rand::{Rng, thread_rng};
 use tokio::{
     sync::{broadcast, mpsc::error::TrySendError},
@@ -16,7 +17,10 @@ use crate::{
     config::PeerId,
     foundation::time::{Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
-    peers::{conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error},
+    peers::{
+        conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error,
+        quality::LinkSample,
+    },
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -131,6 +135,7 @@ pub struct PeerConnPinger {
     ctrl_sender: broadcast::Sender<ZCPacket>,
     latency_stats: Arc<WindowLatency>,
     loss_rate_stats: Arc<AtomicU32>,
+    quality_sample: Arc<ArcSwapOption<LinkSample>>,
     throughput_stats: Arc<Throughput>,
     context: ArcPeerContext,
     network_name: String,
@@ -156,6 +161,7 @@ impl PeerConnPinger {
         ctrl_sender: broadcast::Sender<ZCPacket>,
         latency_stats: Arc<WindowLatency>,
         loss_rate_stats: Arc<AtomicU32>,
+        quality_sample: Arc<ArcSwapOption<LinkSample>>,
         throughput_stats: Arc<Throughput>,
         context: ArcPeerContext,
         network_name: String,
@@ -170,6 +176,7 @@ impl PeerConnPinger {
             latency_stats,
             ctrl_sender,
             loss_rate_stats,
+            quality_sample,
             throughput_stats,
             context,
             network_name,
@@ -246,6 +253,42 @@ impl PeerConnPinger {
         resp.unwrap()
     }
 
+    fn publish_quality_sample(&self, sample: Option<LinkSample>) {
+        self.quality_sample.store(sample.map(Arc::new));
+    }
+
+    /// Records one completed attempt in the probe windows, publishes the
+    /// resulting coherent quality sample, and returns the legacy whole
+    /// percent loss fraction. A liveness echo proves reachability but
+    /// supplies no RTT; only a matching Pong records latency.
+    fn record_probe_result(
+        &self,
+        ret: &Result<PingResponse, Error>,
+        loss_window: &WindowLatency,
+        loss_counter: &AtomicU32,
+    ) -> f64 {
+        if let Ok(response) = ret {
+            if let PingResponse::Pong(lat) = response {
+                self.latency_stats.record_latency(*lat as u32);
+            }
+            loss_window.record_latency(0);
+            loss_counter.store(0, Ordering::Relaxed);
+        } else {
+            loss_window.record_latency(1);
+            loss_counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // This task is the single recording task for both windows, so the
+        // snapshots taken here form one coherent sample.
+        let sample = LinkSample::from_window_snapshots(
+            self.latency_stats.snapshot(),
+            loss_window.snapshot(),
+        );
+        self.publish_quality_sample(sample);
+
+        loss_window.get_latency_us()
+    }
+
     pub async fn pingpong(&mut self) {
         let my_node_id = self.my_peer_id;
 
@@ -253,6 +296,7 @@ impl PeerConnPinger {
         let loss_rate_stats_1 = WindowLatency::new(100);
         // disconnect the connection if lost 5 pingpong consecutively
         let loss_counter = Arc::new(AtomicU32::new(0));
+        self.publish_quality_sample(None);
 
         let (trigger_sender, mut trigger_receiver) = tokio::sync::mpsc::channel(1);
         let mut controller_tasks = JoinSet::new();
@@ -297,23 +341,15 @@ impl PeerConnPinger {
                 .await;
             req_seq = req_seq.wrapping_add(1);
 
-            if let Ok(response) = &ret {
-                // A liveness echo proves reachability, not prompt delivery of a
-                // queued packet. Only a matching Pong supplies an RTT sample.
-                if let PingResponse::Pong(lat) = response {
-                    self.latency_stats.record_latency(*lat as u32);
-                }
-                if let Some(token) = liveness_token {
-                    self.liveness.finish_probe(token);
-                }
-                loss_rate_stats_1.record_latency(0);
-                loss_counter.store(0, Ordering::Relaxed);
-            } else {
-                loss_rate_stats_1.record_latency(1);
-                loss_counter.fetch_add(1, Ordering::Relaxed);
+            if ret.is_ok()
+                && let Some(token) = liveness_token
+            {
+                self.liveness.finish_probe(token);
             }
-
-            let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
+            // A liveness echo proves reachability, not prompt delivery of a
+            // queued packet. Only a matching Pong supplies an RTT sample.
+            let loss_rate_1: f64 =
+                self.record_probe_result(&ret, &loss_rate_stats_1, &loss_counter);
 
             tracing::trace!(
                 ?ret,
@@ -391,6 +427,7 @@ mod tests {
             ctrl_sender.clone(),
             Arc::new(WindowLatency::new(15)),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(ArcSwapOption::empty()),
             Arc::new(Throughput::new()),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
@@ -492,6 +529,7 @@ mod tests {
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(ArcSwapOption::empty()),
             throughput.clone(),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
@@ -551,6 +589,7 @@ mod tests {
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
             Arc::new(AtomicU32::new(0)),
+            Arc::new(ArcSwapOption::empty()),
             Arc::new(Throughput::new()),
             Arc::new(NoopPeerContext::default()),
             "test".to_owned(),
@@ -565,6 +604,87 @@ mod tests {
         assert!(
             result.is_err(),
             "matching business-packet echoes did not keep the connection alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn quality_probe_outcomes_echo_and_consecutive_failures() {
+        use crate::peers::quality::LinkSample;
+
+        let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let quality_sample = Arc::new(ArcSwapOption::empty());
+        let pinger = PeerConnPinger::new(
+            1,
+            2,
+            tunnel.get_sink(),
+            ctrl_sender,
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(AtomicU32::new(0)),
+            quality_sample.clone(),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        );
+        let loss_window = WindowLatency::new(100);
+        let loss_counter = AtomicU32::new(0);
+        let published = |pinger: &PeerConnPinger,
+                         ret: &Result<PingResponse, Error>,
+                         loss_window: &WindowLatency,
+                         loss_counter: &AtomicU32| {
+            pinger.record_probe_result(ret, loss_window, loss_counter);
+            quality_sample.load_full().map(|sample| *sample)
+        };
+
+        // A matching Pong establishes the RTT; loss stays unknown in warm-up.
+        assert_eq!(
+            published(
+                &pinger,
+                &Ok(PingResponse::Pong(10_000)),
+                &loss_window,
+                &loss_counter
+            ),
+            Some(LinkSample {
+                rtt_us: 10_000,
+                loss_bps: None,
+            })
+        );
+
+        // Liveness echoes advance the attempt count without updating RTT:
+        // after 19 further echoes the 20th attempt makes zero loss measured.
+        for _ in 0..19 {
+            published(
+                &pinger,
+                &Ok(PingResponse::LivenessEcho),
+                &loss_window,
+                &loss_counter,
+            );
+        }
+        assert_eq!(
+            quality_sample.load_full().map(|sample| *sample),
+            Some(LinkSample {
+                rtt_us: 10_000,
+                loss_bps: Some(0),
+            })
+        );
+
+        // Five consecutive failures still drive the closure counter (the
+        // pingpong loop breaks on it, as the integration tests above prove)
+        // and are published as 5 failures in 25 attempts.
+        let failure = Err(Error::WaitRespError("timeout".to_owned()));
+        for _ in 0..5 {
+            published(&pinger, &failure, &loss_window, &loss_counter);
+        }
+        assert_eq!(loss_counter.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            quality_sample.load_full().map(|sample| *sample),
+            Some(LinkSample {
+                rtt_us: 10_000,
+                loss_bps: Some(2000),
+            })
         );
     }
 }
