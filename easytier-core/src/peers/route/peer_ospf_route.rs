@@ -7069,6 +7069,25 @@ mod tests {
             }
         );
 
+        // Absent local row blocks like a stripped local profile, even
+        // when every other contributor matches: the shared snapshot
+        // must carry a current matching profile for the local peer too,
+        // or two nodes could choose different policies.
+        let absent_self: Vec<_> = triangle_rows(1000)
+            .into_iter()
+            .filter(|(peer_id, _)| *peer_id != 1)
+            .collect();
+        let calc = StubQualityCalculator::fresh(&absent_self);
+        let t = build_weighted(1, &ospf, &calc, local);
+        assert_eq!(
+            t.quality_mode(),
+            QualityMode::MissingProfile {
+                blocking_peer_id: 1
+            }
+        );
+        assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 3);
+        assert_eq!(t.get_next_hop(3).unwrap().quality_score, None);
+
         // Leaf peer C has no outgoing edges: its stripped profile does
         // not block.
         let leaf_ospf = OspfRouteSnapshot {

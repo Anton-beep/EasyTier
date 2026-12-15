@@ -59,10 +59,13 @@ impl QualityMode {
 }
 
 /// Domain agreement for one frozen snapshot: quality weights are active
-/// only when every eligible source peer (plus the local peer) has a
-/// current matching profile. The lowest blocking peer id is reported
-/// deterministically. The local peer's own profile is the resolved
-/// local one; a center row for the local peer that disagrees blocks.
+/// only when every eligible source peer plus the local peer has a
+/// current matching profile in the shared map. The check is uniform
+/// over the sorted source set plus self, compared against the resolved
+/// local profile, so an absent or stripped local row blocks exactly
+/// like any other contributor; otherwise two nodes sharing this
+/// snapshot could choose different policies. The lowest blocking peer
+/// id is reported deterministically.
 pub(crate) fn evaluate_quality_mode(
     local_profile: Option<QualityProfile>,
     snapshot: Option<&MapSnapshot>,
@@ -83,30 +86,6 @@ pub(crate) fn evaluate_quality_mode(
     sources.insert(my_peer_id);
     for src in sources {
         let row = snapshot.map().get(&src);
-        if src == my_peer_id {
-            let Some(row) = row else { continue };
-            match row.quality_profile.as_ref() {
-                None => {
-                    return QualityMode::MissingProfile {
-                        blocking_peer_id: src,
-                    };
-                }
-                Some(wire) => match QualityProfile::from_wire_profile(wire) {
-                    None => {
-                        return QualityMode::UnsupportedProfile {
-                            blocking_peer_id: src,
-                        };
-                    }
-                    Some(profile) if profile != local_profile => {
-                        return QualityMode::MismatchedProfile {
-                            blocking_peer_id: src,
-                        };
-                    }
-                    Some(_) => {}
-                },
-            }
-            continue;
-        }
         let Some(row) = row else {
             return QualityMode::MissingProfile {
                 blocking_peer_id: src,
