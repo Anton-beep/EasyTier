@@ -587,8 +587,17 @@ impl Peer {
         if let Some(conn) = default_conn.as_ref()
             && !conn.is_closed()
         {
-            conn.send_msg(msg).await?;
-            return Ok(());
+            // Fast path for measured (or quality-disabled) defaults. In
+            // quality mode a cached unmeasured default must not bypass
+            // selection: a measured candidate supersedes it immediately.
+            // The profile comes from the cached ArcSwapOption, never from
+            // cloning packet-path flags.
+            let unmeasured_quality_default =
+                self.quality_profile().is_some() && conn.quality_sample().is_none();
+            if !unmeasured_quality_default {
+                conn.send_msg(msg).await?;
+                return Ok(());
+            }
         }
         drop(default_conn);
 
@@ -1238,6 +1247,58 @@ mod tests {
                 loss_bps: Some(0)
             })
         );
+    }
+
+    #[tokio::test]
+    async fn quality_unbound_send_msg_supersedes_unmeasured_default() {
+        let peer = new_quality_peer();
+        let (sender, mut receiver) = create_packet_recv_chan();
+        let (unmeasured, _unmeasured_server) = add_connection(&peer, sender.clone(), None).await;
+        peer.conns
+            .get(&unmeasured)
+            .unwrap()
+            .value()
+            .clear_quality_sample_for_test();
+        // Establish the unmeasured link as the cached default.
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), unmeasured);
+
+        let (measured, measured_server) = add_connection(&peer, sender, None).await;
+        // Synchronous setup with no tick, selection read, or await in
+        // between: the cached default stays the live unmeasured link while
+        // a measured candidate exists.
+        peer.conns
+            .get(&unmeasured)
+            .unwrap()
+            .value()
+            .clear_quality_sample_for_test();
+        set_quality_sample(&peer, measured, 10_000, Some(0));
+        assert_eq!(
+            peer.default_conn
+                .load()
+                .as_ref()
+                .map(|conn| conn.get_conn_id()),
+            Some(unmeasured)
+        );
+
+        // Unbound traffic must fall through to selection and be delivered
+        // via the measured candidate, not the cached unmeasured default.
+        let mut packet = ZCPacket::new_with_payload(b"packet over measured link");
+        packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        peer.send_msg(packet).await.unwrap();
+        let envelope = crate::foundation::time::timeout(
+            Duration::from_secs(1),
+            recv_packet_envelope_from_chan(&mut receiver),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (packet, ingress) = envelope.into_parts();
+        assert_eq!(packet.payload(), b"packet over measured link");
+        assert_eq!(
+            ingress.peer_connection().unwrap().1,
+            measured_server.get_conn_id()
+        );
+        assert_eq!(peer.get_default_conn_id(), measured);
     }
 
     #[tokio::test]
