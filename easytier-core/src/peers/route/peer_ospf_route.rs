@@ -3114,26 +3114,23 @@ impl PeerRouteServiceImpl {
     }
 
     fn update_route_table(&self) {
-        // A build that consumes a new calculator generation must
-        // advance the route version: next-hop entries only replace
+        // Serialize begin/build/end under one calculator write guard
+        // (this function is synchronous, so no async work happens
+        // while the guard is held; lock order is calculator ->
+        // synced-route-info, matching the snapshot reads below). A
+        // second rebuild therefore cannot replace the frozen state
+        // between capture and acknowledgement, and a generation
+        // arriving after capture stays pending for the next build
+        // because `end_update` acks only the captured generation.
+        // When the captured generation is new, advance the route
+        // version before building: next-hop entries only replace
         // strictly older versions, so a same-version rebuild would
-        // acknowledge the generation (in `end_update`) while keeping
-        // the previous entries, and `need_update` would never fire
-        // for that generation again. Checking `need_update` inside
-        // the same write lock as `begin_update` keeps the version
-        // bump with the frozen generation this build consumes.
-        let consume_new_generation = {
-            let mut calc = self.cost_calculator.write().unwrap();
-            let calc = calc.as_mut().unwrap();
-            let consume = calc.need_update();
-            calc.begin_update();
-            consume
-        };
-        if consume_new_generation {
+        // acknowledge the generation while keeping stale entries.
+        let mut calc = self.cost_calculator.write().unwrap();
+        let calc_box = calc.as_mut().unwrap();
+        if calc_box.begin_update() {
             self.synced_route_info.version.inc();
         }
-
-        let calc_locked = self.cost_calculator.read().unwrap();
         let route_snapshot = self.local_route_snapshot();
         // Resolved local profile from context flags (never raw wire
         // zero values); both tables build from this one frozen
@@ -3144,7 +3141,7 @@ impl PeerRouteServiceImpl {
             self.my_peer_id,
             &route_snapshot,
             NextHopPolicy::LeastHop,
-            calc_locked.as_ref().unwrap(),
+            calc_box,
             local_quality_profile,
         );
 
@@ -3152,18 +3149,11 @@ impl PeerRouteServiceImpl {
             self.my_peer_id,
             &route_snapshot,
             NextHopPolicy::LeastCost,
-            calc_locked.as_ref().unwrap(),
+            calc_box,
             local_quality_profile,
         );
 
-        drop(calc_locked);
-
-        self.cost_calculator
-            .write()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .end_update();
+        calc_box.end_update();
     }
 
     fn update_foreign_network_owner_map(&self) {
@@ -3211,15 +3201,15 @@ impl PeerRouteServiceImpl {
     }
 
     /// The update routine's automatic cost-change check: when the
-    /// cost calculator reports a new snapshot generation, advance
-    /// the route version, rebuild both tables and notify public IPv6
+    /// cost calculator reports a new snapshot generation, rebuild
+    /// both tables (which advances the route version exactly once
+    /// when it consumes that generation) and notify public IPv6
     /// route changes. Returns true when a rebuild happened.
     fn rebuild_route_table_if_cost_changed(&self) -> bool {
         if !self.cost_calculator_need_update() {
             return false;
         }
         tracing::debug!("cost_calculator_need_update");
-        self.synced_route_info.version.inc();
         self.update_route_table();
         if let Some(public_ipv6_service) = self.public_ipv6_service() {
             public_ipv6_service.handle_route_change();
@@ -4669,14 +4659,6 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
-    /// Runs one iteration of the update routine's automatic
-    /// cost-change check (the same code path the routine calls every
-    /// loop iteration), for controlled integration tests.
-    #[cfg(test)]
-    pub(crate) fn rebuild_route_table_if_cost_changed_for_test(&self) -> bool {
-        self.service_impl.rebuild_route_table_if_cost_changed()
-    }
-
     pub(crate) async fn withdraw_self_conn_info(&self) -> bool {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
@@ -6924,6 +6906,11 @@ mod tests {
         generation: u64,
         acknowledged_generation: u64,
         frozen_generation: u64,
+        /// One-shot snapshot swap applied on the second
+        /// `begin_update`, simulating a generation that arrives
+        /// between a `need_update` check and the frozen capture.
+        bumped_rows: Option<Vec<(PeerId, PeerInfoForGlobalMap)>>,
+        began: bool,
     }
 
     impl StubQualityCalculator {
@@ -6945,6 +6932,8 @@ mod tests {
                 generation: 1,
                 acknowledged_generation: 1,
                 frozen_generation: 1,
+                bumped_rows: None,
+                began: false,
             }
         }
         fn fresh(rows: &[(PeerId, PeerInfoForGlobalMap)]) -> Self {
@@ -6957,8 +6946,18 @@ mod tests {
     }
 
     impl RouteCostCalculatorInterface for StubQualityCalculator {
-        fn begin_update(&mut self) {
+        fn begin_update(&mut self) -> bool {
+            if self.began
+                && let Some(rows) = self.bumped_rows.take()
+            {
+                let acknowledged = self.acknowledged_generation;
+                *self = Self::fresh(&rows);
+                self.acknowledged_generation = acknowledged;
+                self.generation = acknowledged + 1;
+            }
+            self.began = true;
             self.frozen_generation = self.generation;
+            self.frozen_generation != self.acknowledged_generation
         }
         fn end_update(&mut self) {
             self.acknowledged_generation = self.frozen_generation;
@@ -7109,14 +7108,7 @@ mod tests {
         );
     }
 
-    /// Regression: a rebuild triggered by a non-routine path (no route
-    /// version increment of its own) must still replace next-hop
-    /// entries when it consumes a new calculator generation.
-    /// Previously the generation was acknowledged while same-version
-    /// entries kept the stale next hop, and `need_update` never fired
-    /// for that generation again.
-    #[test]
-    fn quality_same_version_rebuild_consumes_generation_once() {
+    fn quality_triangle_service() -> PeerRouteServiceImpl {
         let mut flags = crate::proto::common::Flags::defaults();
         flags.quality_first = true;
         let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(flags));
@@ -7127,6 +7119,18 @@ mod tests {
         install_conn_row(&service, 1, [2, 3]);
         install_conn_row(&service, 2, [1, 3]);
         install_conn_row(&service, 3, [1, 2]);
+        service
+    }
+
+    /// Regression: a rebuild triggered by a non-routine path (no route
+    /// version increment of its own) must still replace next-hop
+    /// entries when it consumes a new calculator generation.
+    /// Previously the generation was acknowledged while same-version
+    /// entries kept the stale next hop, and `need_update` never fired
+    /// for that generation again.
+    #[test]
+    fn quality_same_version_rebuild_consumes_generation_once() {
+        let service = quality_triangle_service();
 
         let install_calculator = |service: &PeerRouteServiceImpl,
                                   rows: &[(PeerId, PeerInfoForGlobalMap)],
@@ -7174,6 +7178,53 @@ mod tests {
         let hop = service.route_table_with_cost.get_next_hop(3).unwrap();
         assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(15)));
         assert!(!service.cost_calculator_need_update());
+    }
+
+    /// Deterministic race regression: a new generation arriving
+    /// between the `need_update` check and the frozen capture inside
+    /// `begin_update` must still advance the route version when the
+    /// build consumes it. The stub swaps its snapshot on begin, so
+    /// `need_update` is false before the build and the captured
+    /// generation is newer than the acknowledged one.
+    #[test]
+    fn quality_generation_arriving_during_begin_is_consumed_with_version_bump() {
+        let service = quality_triangle_service();
+        let mut calc = StubQualityCalculator::fresh(&triangle_rows(0));
+        calc.bumped_rows = Some(triangle_rows(1000));
+        *service.cost_calculator.write().unwrap() = Some(Box::new(calc));
+
+        // Baseline clean build installs the direct entry at the
+        // initial route version and consumes generation 1.
+        service.update_route_table();
+        assert_eq!(
+            service
+                .route_table_with_cost
+                .get_next_hop(3)
+                .unwrap()
+                .next_hop_peer_id,
+            3
+        );
+        assert!(!service.cost_calculator_need_update());
+        // The lossy generation arrives during the next begin, after
+        // the need_update check has already returned false.
+        service.update_route_table();
+        let hop = service.route_table_with_cost.get_next_hop(3).unwrap();
+        assert_eq!(
+            (hop.next_hop_peer_id, hop.quality_score),
+            (2, Some(50)),
+            "generation captured during begin must replace entries"
+        );
+        assert!(
+            !service.cost_calculator_need_update(),
+            "captured generation is acknowledged exactly once"
+        );
+        assert_eq!(
+            service.synced_route_info.version.get(),
+            1,
+            "exactly one version bump for the consumed generation"
+        );
+        assert!(!service.rebuild_route_table_if_cost_changed());
+        assert_eq!(service.synced_route_info.version.get(), 1);
     }
 
     #[test]

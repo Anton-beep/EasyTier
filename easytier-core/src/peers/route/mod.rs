@@ -64,7 +64,14 @@ pub type RouteInterfaceBox = Box<dyn RouteInterface + Send + Sync>;
 
 #[auto_impl::auto_impl(Box , &mut)]
 pub trait RouteCostCalculatorInterface: Send + Sync {
-    fn begin_update(&mut self) {}
+    /// Freezes the snapshot this build will consume and returns
+    /// whether the captured generation differs from the previously
+    /// acknowledged one. Callers must advance the route version
+    /// exactly when this returns true, so same-version entry guards
+    /// cannot keep stale entries while the generation is acked.
+    fn begin_update(&mut self) -> bool {
+        false
+    }
     fn end_update(&mut self) {}
 
     fn calculate_cost(&self, _src: PeerId, _dst: PeerId) -> i32 {

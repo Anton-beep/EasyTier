@@ -446,12 +446,17 @@ impl RouteCostCalculatorInterface for PeerCenterCostCalculator {
         self.directed_cost(dst, src).unwrap_or(500)
     }
 
-    fn begin_update(&mut self) {
+    fn begin_update(&mut self) -> bool {
         let now = Instant::now();
         let snapshot = self.snapshot.read().unwrap();
         self.frozen = snapshot.clone();
         self.frozen_fresh = self.frozen.is_fresh_at(now);
         self.frozen_generation = self.frozen.generation_at(now);
+        // Compare the generation captured above (under the snapshot
+        // lock) against the acknowledged one: a generation arriving
+        // after an earlier `need_update` check is still reported
+        // here, because the capture itself is the consumption point.
+        self.frozen_generation != self.acknowledged_generation
     }
 
     fn end_update(&mut self) {

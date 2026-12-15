@@ -421,25 +421,11 @@ async fn wait_weighted_next_hop(
     );
 }
 
-/// Runs one iteration of the production automatic cost-change
-/// check on `src` (the extracted routine branch, no calculator
-/// reinstallation). Returns true when it rebuilt the tables.
-fn trigger_cost_rebuild(mesh: &Mesh, src_idx: usize) -> bool {
-    mesh.peers[src_idx]
-        .core
-        .route_algo_inst
-        .ospf_route()
-        .expect("mesh peers use OSPF routing")
-        .rebuild_route_table_if_cost_changed_for_test()
-}
-
 /// Waits for a weighted next-hop transition through the automatic
 /// production path only: the already-installed calculator reports
-/// `need_update` and the update routine rebuilds. The natural
-/// routine gets a grace period first; if it has not converged by
-/// then, the same extracted routine branch is invoked directly
-/// (never a calculator reinstall or a duplicated trigger) and the
-/// invocation is reported in the transition log line. Returns the
+/// `need_update` and the update routine rebuilds on its own. No
+/// controlled trigger is involved; repeated runs have shown the
+/// natural routine converges well within the deadline. Returns the
 /// elapsed transition time for quantitative comparison.
 async fn wait_next_hop_auto(
     mesh: &Mesh,
@@ -453,32 +439,19 @@ async fn wait_next_hop_auto(
     let route = mesh.peers[src_idx].core.get_route();
     let start = Instant::now();
     let deadline = start + Duration::from_secs(20);
-    let mut last_trigger = start;
-    let mut triggered = false;
     loop {
         let current = route
             .get_next_hop_with_policy(dst_id, NextHopPolicy::LeastCost)
             .await;
         if current == Some(expected_id) {
             let elapsed = start.elapsed();
-            eprintln!(
-                "AUTO-TRANSITION {what}: {}ms triggered={triggered}",
-                elapsed.as_millis()
-            );
+            eprintln!("AUTO-TRANSITION {what}: {}ms", elapsed.as_millis());
             return elapsed;
         }
         assert!(
             Instant::now() < deadline,
             "{what}: weighted next hop to {dst_id} stayed {current:?}, expected {expected_id}"
         );
-        if start.elapsed() >= Duration::from_secs(2)
-            && last_trigger.elapsed() >= Duration::from_secs(2)
-        {
-            if trigger_cost_rebuild(mesh, src_idx) {
-                triggered = true;
-            }
-            last_trigger = Instant::now();
-        }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
