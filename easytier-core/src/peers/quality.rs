@@ -1,4 +1,7 @@
-use easytier_proto::common::Flags;
+use easytier_proto::{common::Flags, peer_rpc::RoutingQualityProfile};
+
+/// Wire version of [`RoutingQualityProfile`] published with quality reports.
+pub(crate) const ROUTING_QUALITY_PROFILE_VERSION: u32 = 1;
 
 /// Minimum completed attempts before probe loss is reported instead of unknown.
 pub(crate) const MIN_PROBE_ATTEMPTS_FOR_LOSS: u32 = 20;
@@ -19,6 +22,29 @@ impl QualityProfile {
             weight: flags.quality_loss_weight,
             hop_penalty: flags.quality_hop_penalty,
         })
+    }
+
+    /// Wire form of this profile, tagged with the current routing version.
+    pub(crate) fn to_wire_profile(self) -> RoutingQualityProfile {
+        RoutingQualityProfile {
+            version: ROUTING_QUALITY_PROFILE_VERSION,
+            weight: self.weight,
+            hop_penalty: self.hop_penalty,
+        }
+    }
+
+    /// Validated profile from a wire form: only the current version and
+    /// the configured value ranges (weight 1-100, hop penalty 0-1,000)
+    /// are accepted; anything else is not a usable profile.
+    #[allow(dead_code)] // Remote profiles are validated by weighted routing.
+    pub(crate) fn from_wire_profile(wire: &RoutingQualityProfile) -> Option<Self> {
+        (wire.version == ROUTING_QUALITY_PROFILE_VERSION
+            && (1..=100).contains(&wire.weight)
+            && wire.hop_penalty <= 1000)
+            .then_some(Self {
+                weight: wire.weight,
+                hop_penalty: wire.hop_penalty,
+            })
     }
 
     /// `hop_penalty + rtt_ms + round_half_up(weight * loss_bps^2 / 10000)`.
@@ -78,7 +104,7 @@ impl LinkSample {
 
 #[cfg(test)]
 mod tests {
-    use easytier_proto::common::Flags;
+    use easytier_proto::{common::Flags, peer_rpc::RoutingQualityProfile};
 
     use super::*;
     use crate::tunnel::stats::WindowLatency;
@@ -142,6 +168,77 @@ mod tests {
                 hop_penalty: 0,
             })
         );
+    }
+
+    #[test]
+    fn quality_profile_wire_mapping() {
+        let profile = QualityProfile {
+            weight: 2,
+            hop_penalty: 5,
+        };
+        let wire = profile.to_wire_profile();
+        assert_eq!(
+            wire,
+            RoutingQualityProfile {
+                version: 1,
+                weight: 2,
+                hop_penalty: 5,
+            }
+        );
+        assert_eq!(QualityProfile::from_wire_profile(&wire), Some(profile));
+
+        // Boundary values of the validated ranges round-trip.
+        for wire in [
+            RoutingQualityProfile {
+                version: 1,
+                weight: 1,
+                hop_penalty: 0,
+            },
+            RoutingQualityProfile {
+                version: 1,
+                weight: 100,
+                hop_penalty: 1000,
+            },
+        ] {
+            assert_eq!(
+                QualityProfile::from_wire_profile(&wire),
+                Some(QualityProfile {
+                    weight: wire.weight,
+                    hop_penalty: wire.hop_penalty,
+                })
+            );
+        }
+
+        // Unsupported versions and out-of-range values are not profiles.
+        for wire in [
+            RoutingQualityProfile {
+                version: 0,
+                weight: 2,
+                hop_penalty: 5,
+            },
+            RoutingQualityProfile {
+                version: 2,
+                weight: 2,
+                hop_penalty: 5,
+            },
+            RoutingQualityProfile {
+                version: 1,
+                weight: 0,
+                hop_penalty: 5,
+            },
+            RoutingQualityProfile {
+                version: 1,
+                weight: 101,
+                hop_penalty: 5,
+            },
+            RoutingQualityProfile {
+                version: 1,
+                weight: 2,
+                hop_penalty: 1001,
+            },
+        ] {
+            assert_eq!(QualityProfile::from_wire_profile(&wire), None);
+        }
     }
 
     #[test]

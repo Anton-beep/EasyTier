@@ -78,12 +78,26 @@ impl PeerCenterServer {
     fn calc_global_digest_data(peer_infos: &BTreeMap<PeerId, PeerCenterInfoEntry>) -> Digest {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         peer_infos.len().hash(&mut hasher);
+        // BTreeMap iteration keeps reporting peers and their direct peers
+        // in deterministic ID order. Hashing each `Option` keeps absent
+        // quality fields distinct from present zero values.
         for (src_peer_id, entry) in peer_infos {
             src_peer_id.hash(&mut hasher);
+            match &entry.peer_info.quality_profile {
+                None => 0u8.hash(&mut hasher),
+                Some(profile) => {
+                    1u8.hash(&mut hasher);
+                    profile.version.hash(&mut hasher);
+                    profile.weight.hash(&mut hasher);
+                    profile.hop_penalty.hash(&mut hasher);
+                }
+            }
             entry.peer_info.direct_peers.len().hash(&mut hasher);
             for (dst_peer_id, peer_info) in &entry.peer_info.direct_peers {
                 dst_peer_id.hash(&mut hasher);
                 peer_info.latency_ms.hash(&mut hasher);
+                peer_info.quality_rtt_ms.hash(&mut hasher);
+                peer_info.loss_rate_bps.hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -148,7 +162,7 @@ impl PeerCenterRpc for PeerCenterServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::peer_rpc::DirectConnectedPeerInfo;
+    use crate::proto::peer_rpc::{DirectConnectedPeerInfo, RoutingQualityProfile};
 
     #[tokio::test]
     async fn server_clones_share_instance_data() {
@@ -156,9 +170,13 @@ mod tests {
         let server_clone = server.clone();
 
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                ..Default::default()
+            },
+        );
 
         server
             .report_peers(
@@ -188,9 +206,13 @@ mod tests {
         let server_b = PeerCenterServer::new();
 
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(101, DirectConnectedPeerInfo { latency_ms: 5 });
+        peers.direct_peers.insert(
+            101,
+            DirectConnectedPeerInfo {
+                latency_ms: 5,
+                ..Default::default()
+            },
+        );
 
         server_a
             .report_peers(
@@ -226,9 +248,13 @@ mod tests {
     async fn peer_report_replaces_removed_neighbors() {
         let server = PeerCenterServer::new();
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                ..Default::default()
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -283,9 +309,13 @@ mod tests {
     async fn peer_latency_change_invalidates_digest() {
         let server = PeerCenterServer::new();
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                ..Default::default()
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -305,9 +335,13 @@ mod tests {
             .unwrap();
 
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 30 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 30,
+                ..Default::default()
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -338,9 +372,13 @@ mod tests {
     async fn expired_peer_report_invalidates_digest() {
         let server = PeerCenterServer::new();
         let mut peers = PeerInfoForGlobalMap::default();
-        peers
-            .direct_peers
-            .insert(100, DirectConnectedPeerInfo { latency_ms: 3 });
+        peers.direct_peers.insert(
+            100,
+            DirectConnectedPeerInfo {
+                latency_ms: 3,
+                ..Default::default()
+            },
+        );
         server
             .report_peers(
                 BaseController::default(),
@@ -380,5 +418,98 @@ mod tests {
             "expired peer did not change digest"
         );
         assert!(!updated.global_peer_map.contains_key(&99));
+    }
+
+    #[tokio::test]
+    async fn quality_digest_tracks_presence_profile_and_values() {
+        fn quality_peers(
+            profile: Option<RoutingQualityProfile>,
+            quality_rtt_ms: Option<i32>,
+            loss_rate_bps: Option<u32>,
+        ) -> PeerInfoForGlobalMap {
+            let mut peers = PeerInfoForGlobalMap {
+                quality_profile: profile,
+                ..Default::default()
+            };
+            peers.direct_peers.insert(
+                100,
+                DirectConnectedPeerInfo {
+                    latency_ms: 10,
+                    quality_rtt_ms,
+                    loss_rate_bps,
+                },
+            );
+            peers
+        }
+
+        let profile = |weight, version| RoutingQualityProfile {
+            version,
+            weight,
+            hop_penalty: 5,
+        };
+        let server = PeerCenterServer::new();
+        let mut digest = 0;
+        // Each step changes exactly one aspect; the repeated first step
+        // must leave the digest untouched (empty response).
+        let steps: Vec<(PeerInfoForGlobalMap, bool)> = vec![
+            (quality_peers(Some(profile(2, 1)), Some(25), Some(0)), true),
+            (quality_peers(Some(profile(2, 1)), Some(25), Some(0)), false),
+            // Measured zero loss becomes unknown loss: presence changes.
+            (quality_peers(Some(profile(2, 1)), Some(25), None), true),
+            (quality_peers(Some(profile(2, 1)), Some(25), Some(0)), true),
+            // Loss value only.
+            (
+                quality_peers(Some(profile(2, 1)), Some(25), Some(100)),
+                true,
+            ),
+            // Quality RTT only.
+            (
+                quality_peers(Some(profile(2, 1)), Some(26), Some(100)),
+                true,
+            ),
+            // Profile weight only.
+            (
+                quality_peers(Some(profile(3, 1)), Some(26), Some(100)),
+                true,
+            ),
+            // Profile version only.
+            (
+                quality_peers(Some(profile(3, 2)), Some(26), Some(100)),
+                true,
+            ),
+            // Profile presence only.
+            (quality_peers(None, Some(26), Some(100)), true),
+        ];
+        for (peers, expect_changed) in steps {
+            server
+                .report_peers(
+                    BaseController::default(),
+                    ReportPeersRequest {
+                        my_peer_id: 99,
+                        peer_infos: Some(peers),
+                    },
+                )
+                .await
+                .unwrap();
+            let resp = server
+                .get_global_peer_map(
+                    BaseController::default(),
+                    GetGlobalPeerMapRequest { digest },
+                )
+                .await
+                .unwrap();
+            if expect_changed {
+                assert!(
+                    resp.digest.is_some() && resp.global_peer_map.contains_key(&99),
+                    "quality change did not invalidate digest: {resp:?}"
+                );
+                digest = resp.digest.unwrap();
+            } else {
+                assert!(
+                    resp.digest.is_none() && resp.global_peer_map.is_empty(),
+                    "unchanged quality report invalidated digest: {resp:?}"
+                );
+            }
+        }
     }
 }

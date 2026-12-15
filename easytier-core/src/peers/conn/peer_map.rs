@@ -31,6 +31,7 @@ use super::{
     peer::Peer,
     peer_conn::{PeerConn, PeerConnId},
 };
+use crate::peers::quality::QualityProfile;
 use crate::peers::{
     PacketRecvChan,
     route::{ArcRoute, NextHopPolicy},
@@ -437,19 +438,33 @@ impl Drop for PeerMap {
 }
 
 /// Aggregates the directly-connected peers of several peer maps into the
-/// peer-center reporting format, keeping the lowest observed latency per peer.
+/// peer-center reporting format, keeping the lowest observed latency per peer
+/// as the legacy `latency_ms`. When quality routing is enabled on a peer
+/// map, the report also carries that map's resolved scoring profile and,
+/// per peer, the coherent sample of the tunnel selected from the same map
+/// that supplied the legacy minimum; disabled reporters omit both.
 pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForGlobalMap {
     let mut peers = BTreeSet::new();
     for peer_map in peer_maps {
         peers.extend(peer_map.list_peers());
     }
 
-    let mut ret = PeerInfoForGlobalMap::default();
+    // The reporter publishes one profile: the resolved profile of the
+    // first peer map (in caller order) that has quality routing enabled.
+    let mut ret = PeerInfoForGlobalMap {
+        quality_profile: peer_maps
+            .iter()
+            .find_map(|peer_map| QualityProfile::from_flags(&peer_map.context.flags()))
+            .map(QualityProfile::to_wire_profile),
+        ..Default::default()
+    };
     for peer in peers {
         let mut conns = None;
+        let mut source_map = None;
         for peer_map in peer_maps {
             if let Some(found) = peer_map.list_peer_conns(peer).await {
                 conns = Some(found);
+                source_map = Some(peer_map.clone());
                 break;
             }
         }
@@ -462,10 +477,23 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
             continue;
         };
 
+        let (quality_rtt_ms, loss_rate_bps) = source_map
+            .and_then(|peer_map| peer_map.get_peer_by_id(peer))
+            .and_then(|peer| peer.selected_quality())
+            .map(|sample| {
+                (
+                    Some(i32::try_from(sample.rtt_ms()).unwrap_or(i32::MAX)),
+                    sample.loss_bps,
+                )
+            })
+            .unwrap_or((None, None));
+
         ret.direct_peers.insert(
             peer,
             DirectConnectedPeerInfo {
                 latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
+                quality_rtt_ms,
+                loss_rate_bps,
             },
         );
     }

@@ -121,14 +121,19 @@ impl From<Vec<crate::api::instance::PeerInfo>> for PeerInfoForGlobalMap {
                 continue;
             };
 
+            // API conversion has no selected-tunnel quality sample; the
+            // optional quality extensions stay absent rather than invented.
             let dp_info = DirectConnectedPeerInfo {
                 latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
+                quality_rtt_ms: None,
+                loss_rate_bps: None,
             };
 
             peer_map.insert(peer.peer_id, dp_info);
         }
         PeerInfoForGlobalMap {
             direct_peers: peer_map,
+            quality_profile: None,
         }
     }
 }
@@ -508,5 +513,58 @@ mod tests {
 
         assert!(proof.verify_credential_hmac_with_bytes(&raw_credential_bytes, "sec-1"));
         assert!(!proof.verify_credential_hmac("sec-1"));
+    }
+
+    #[test]
+    fn quality_wire_legacy_payload_absent_extensions() {
+        // Legacy latency-only encoding of DirectConnectedPeerInfo:
+        // field 1 (latency_ms) as a varint with value 10, nothing else.
+        let legacy = DirectConnectedPeerInfo::decode(&[0x08, 10][..]).expect("legacy payload");
+        assert_eq!(legacy.latency_ms, 10);
+        assert_eq!(legacy.quality_rtt_ms, None);
+        assert_eq!(legacy.loss_rate_bps, None);
+
+        let legacy_map = PeerInfoForGlobalMap {
+            direct_peers: [(2, legacy.clone())].into_iter().collect(),
+            quality_profile: None,
+        };
+        let decoded = PeerInfoForGlobalMap::decode(legacy_map.encode_to_vec().as_slice())
+            .expect("legacy map payload");
+        assert_eq!(decoded.quality_profile, None);
+        assert_eq!(decoded.direct_peers[&2].loss_rate_bps, None);
+
+        // Measured zero loss is present on the wire and stays distinct
+        // from absent (unknown) loss after a round trip.
+        let measured_zero = DirectConnectedPeerInfo {
+            latency_ms: 10,
+            quality_rtt_ms: Some(25),
+            loss_rate_bps: Some(0),
+        };
+        let bytes = measured_zero.encode_to_vec();
+        assert_ne!(bytes, legacy.encode_to_vec());
+        let decoded = DirectConnectedPeerInfo::decode(bytes.as_slice()).expect("quality payload");
+        assert_eq!(decoded.quality_rtt_ms, Some(25));
+        assert_eq!(decoded.loss_rate_bps, Some(0));
+        assert_ne!(decoded.loss_rate_bps, legacy.loss_rate_bps);
+
+        // The scoring profile round-trips alongside the direct peers.
+        let with_profile = PeerInfoForGlobalMap {
+            quality_profile: Some(RoutingQualityProfile {
+                version: 1,
+                weight: 2,
+                hop_penalty: 5,
+            }),
+            ..legacy_map
+        };
+        let decoded = PeerInfoForGlobalMap::decode(with_profile.encode_to_vec().as_slice())
+            .expect("profile payload");
+        assert_eq!(
+            decoded.quality_profile,
+            Some(RoutingQualityProfile {
+                version: 1,
+                weight: 2,
+                hop_penalty: 5,
+            })
+        );
     }
 }

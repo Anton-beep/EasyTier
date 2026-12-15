@@ -288,10 +288,21 @@ service TcpHolePunchRpc {
   rpc ExchangeMappedAddr(TcpHolePunchRequest) returns (TcpHolePunchResponse);
 }
 
-message DirectConnectedPeerInfo { int32 latency_ms = 1; }
+message RoutingQualityProfile {
+  uint32 version = 1;
+  uint32 weight = 2;
+  uint32 hop_penalty = 3;
+}
+
+message DirectConnectedPeerInfo {
+  int32 latency_ms = 1;
+  optional int32 quality_rtt_ms = 2;
+  optional uint32 loss_rate_bps = 3;
+}
 
 message PeerInfoForGlobalMap {
   map<uint32, DirectConnectedPeerInfo> direct_peers = 1;
+  optional RoutingQualityProfile quality_profile = 2;
 }
 
 message ReportPeersRequest {

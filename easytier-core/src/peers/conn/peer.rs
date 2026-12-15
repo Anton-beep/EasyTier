@@ -545,7 +545,6 @@ impl Peer {
     /// Coherent quality sample of the currently selected default connection,
     /// selecting on demand when idle. `None` when quality routing is
     /// disabled, no connection is live, or the selection is unmeasured.
-    #[allow(dead_code)] // Consumed by quality reporting in the next task.
     pub(crate) fn selected_quality(&self) -> Option<LinkSample> {
         self.quality_profile()?;
         self.select_conn()?.quality_sample()
@@ -1447,5 +1446,108 @@ mod tests {
                     .load(Ordering::Relaxed)
             );
         }
+    }
+
+    async fn add_map_connection(
+        peer_map: &Arc<crate::peers::conn::peer_map::PeerMap>,
+        context: ArcPeerContext,
+        recv: PacketRecvChan,
+    ) -> (PeerConnId, PeerConn) {
+        let (left, right) = create_ring_tunnel_pair();
+        let sessions = Arc::new(PeerSessionStore::new());
+        let mut client = PeerConn::new(1, context, left, sessions.clone());
+        let mut server = PeerConn::new(2, Arc::new(NoopPeerContext::default()), right, sessions);
+        let (left, right) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        left.unwrap();
+        right.unwrap();
+        server.start_recv_loop(recv).await;
+        let id = client.get_conn_id();
+        peer_map.add_new_peer_conn(client).await.unwrap();
+        (id, server)
+    }
+
+    fn inject_map_sample(
+        peer_map: &Arc<crate::peers::conn::peer_map::PeerMap>,
+        peer_id: PeerId,
+        conn_id: PeerConnId,
+        latency_us: u32,
+        loss_bps: Option<u32>,
+    ) {
+        let peer = peer_map.get_peer_by_id(peer_id).unwrap();
+        let conn = peer.conns.get(&conn_id).unwrap().value().clone();
+        // Fill the 15-entry legacy latency window synchronously so a real
+        // ring ping recorded during fixture awaits cannot skew the mean.
+        for _ in 0..15 {
+            conn.record_latency_for_test(latency_us);
+        }
+        conn.record_quality_sample_for_test(u64::from(latency_us), loss_bps);
+    }
+
+    #[tokio::test]
+    async fn quality_peer_report_selected_tunnel() {
+        let context: ArcPeerContext =
+            Arc::new(NoopPeerContext::default().with_flags(quality_flags()));
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer_map = Arc::new(crate::peers::conn::peer_map::PeerMap::new(
+            sender.clone(),
+            context.clone(),
+            1,
+        ));
+        let (lossy, _lossy_server) =
+            add_map_connection(&peer_map, context.clone(), sender.clone()).await;
+        let (healthy, _healthy_server) =
+            add_map_connection(&peer_map, context.clone(), sender.clone()).await;
+
+        // Synchronous injection with no await before reporting: the fast
+        // 10 ms tunnel loses 10% of probes, the selected 25 ms tunnel is
+        // clean. No data has been sent on either tunnel.
+        inject_map_sample(&peer_map, 2, lossy, 10_000, Some(1000));
+        inject_map_sample(&peer_map, 2, healthy, 25_000, Some(0));
+
+        let info =
+            crate::peers::conn::peer_map::direct_peer_info(std::slice::from_ref(&peer_map)).await;
+        let direct = &info.direct_peers[&2];
+        assert_eq!(
+            (
+                direct.latency_ms,
+                direct.quality_rtt_ms,
+                direct.loss_rate_bps
+            ),
+            (10, Some(25), Some(0))
+        );
+        assert_eq!(
+            info.quality_profile,
+            Some(crate::proto::peer_rpc::RoutingQualityProfile {
+                version: 1,
+                weight: 2,
+                hop_penalty: 5,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn quality_peer_report_disabled_omits_extensions() {
+        let context: ArcPeerContext = Arc::new(
+            NoopPeerContext::default().with_flags(crate::proto::common::Flags::defaults()),
+        );
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peer_map = Arc::new(crate::peers::conn::peer_map::PeerMap::new(
+            sender.clone(),
+            context.clone(),
+            1,
+        ));
+        let (conn, _server) = add_map_connection(&peer_map, context, sender.clone()).await;
+        inject_map_sample(&peer_map, 2, conn, 10_000, Some(0));
+
+        let info =
+            crate::peers::conn::peer_map::direct_peer_info(std::slice::from_ref(&peer_map)).await;
+        let direct = &info.direct_peers[&2];
+        assert_eq!(direct.latency_ms, 10);
+        assert_eq!(direct.quality_rtt_ms, None);
+        assert_eq!(direct.loss_rate_bps, None);
+        assert_eq!(info.quality_profile, None);
     }
 }
