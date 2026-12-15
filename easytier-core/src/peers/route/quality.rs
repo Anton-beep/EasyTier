@@ -46,8 +46,6 @@ impl QualityMode {
         matches!(self, Self::Active)
     }
 
-    // Consumed by Task 8 diagnostics projection.
-    #[allow(dead_code)]
     pub(crate) fn blocking_peer_id(self) -> Option<PeerId> {
         match self {
             Self::MissingProfile { blocking_peer_id }

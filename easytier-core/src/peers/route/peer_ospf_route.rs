@@ -50,7 +50,10 @@ use crate::{
         util::shrink_dashmap,
     },
     proto::{
-        common::{NatType, RuntimeTimestamp as Timestamp, TimestampExt},
+        common::{
+            NatType, RouteQuality, RouteQualityFallbackReason, RouteQualityPolicy,
+            RuntimeTimestamp as Timestamp, TimestampExt,
+        },
         core_peer::peer::{
             ListPublicIpv6InfoResponse as CoreListPublicIpv6InfoResponse,
             PublicIpv6LeaseInfo as CorePublicIpv6LeaseInfo, Route as CoreRouteInfo,
@@ -207,8 +210,6 @@ impl OspfRouteSnapshotLookup<'_> {
 type PeerGraph = Graph<PeerId, usize, Directed>;
 type PeerIdToNodeIdxMap = HashMap<PeerId, NodeIndex>;
 
-// Quality fields are projected into protobuf diagnostics by Task 8.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct OspfNextHopInfo {
     pub next_hop_peer_id: PeerId,
@@ -259,7 +260,6 @@ impl OspfRouteTable {
     /// Effective quality mode of the last rebuild of this table. The
     /// least-hop table always reports `Disabled`; the weighted table
     /// reports its active or fallback reason.
-    #[allow(dead_code)] // Consumed by Task 8 diagnostics.
     pub fn quality_mode(&self) -> QualityMode {
         *self.quality_mode.read()
     }
@@ -883,10 +883,79 @@ impl OspfRouteTable {
         }
     }
 
+    /// Projects one weighted decision into operator diagnostics. A
+    /// disabled local profile publishes nothing (legacy routes stay
+    /// byte-identical); `p2p_only` wins over every weighted policy so
+    /// a hypothetical quality route is never reported as used, and
+    /// fallback modes name the reason (and blocking peer) without a
+    /// score. Score values are points, not milliseconds or hops.
+    fn route_quality_for(
+        mode: QualityMode,
+        score: Option<u64>,
+        estimated_rtt: bool,
+        p2p_only: bool,
+    ) -> Option<RouteQuality> {
+        if matches!(mode, QualityMode::Disabled) {
+            return None;
+        }
+        if p2p_only {
+            return Some(RouteQuality {
+                policy: RouteQualityPolicy::P2pOnly as i32,
+                fallback_reason: RouteQualityFallbackReason::P2pOnly as i32,
+                blocking_peer_id: None,
+                score: None,
+                estimated_rtt: false,
+            });
+        }
+        let (policy, fallback_reason, estimated_rtt) = match mode {
+            QualityMode::Active => (
+                RouteQualityPolicy::Quality,
+                RouteQualityFallbackReason::Unspecified,
+                estimated_rtt,
+            ),
+            QualityMode::MissingMap => (
+                RouteQualityPolicy::LatencyFirst,
+                RouteQualityFallbackReason::MissingMap,
+                false,
+            ),
+            QualityMode::StaleMap => (
+                RouteQualityPolicy::LatencyFirst,
+                RouteQualityFallbackReason::StaleMap,
+                false,
+            ),
+            QualityMode::MissingProfile { .. } => (
+                RouteQualityPolicy::LatencyFirst,
+                RouteQualityFallbackReason::MissingProfile,
+                false,
+            ),
+            QualityMode::UnsupportedProfile { .. } => (
+                RouteQualityPolicy::LatencyFirst,
+                RouteQualityFallbackReason::UnsupportedProfile,
+                false,
+            ),
+            QualityMode::MismatchedProfile { .. } => (
+                RouteQualityPolicy::LatencyFirst,
+                RouteQualityFallbackReason::MismatchedProfile,
+                false,
+            ),
+            QualityMode::Disabled => unreachable!("disabled handled above"),
+        };
+        Some(RouteQuality {
+            policy: policy as i32,
+            fallback_reason: fallback_reason as i32,
+            blocking_peer_id: mode.blocking_peer_id(),
+            score: matches!(mode, QualityMode::Active)
+                .then_some(score)
+                .flatten(),
+            estimated_rtt,
+        })
+    }
+
     pub fn list_routes(
         &self,
         my_peer_id: PeerId,
         route_table_with_cost: &Self,
+        p2p_only: bool,
     ) -> Vec<CoreRouteInfo> {
         let mut routes = Vec::new();
         for item in self.peer_infos.iter() {
@@ -906,6 +975,17 @@ impl OspfRouteTable {
                 next_hop_peer_latency_first.map(|x| x.next_hop_peer_id);
             route.cost_latency_first = next_hop_peer_latency_first.map(|x| x.path_len as i32);
             route.path_latency_latency_first = next_hop_peer_latency_first.map(|x| x.path_latency);
+            let quality_mode = next_hop_peer_latency_first
+                .map(|x| x.quality_mode)
+                .unwrap_or_else(|| route_table_with_cost.quality_mode());
+            route.route_quality = Self::route_quality_for(
+                quality_mode,
+                next_hop_peer_latency_first.and_then(|x| x.quality_score),
+                next_hop_peer_latency_first
+                    .map(|x| x.estimated_rtt)
+                    .unwrap_or(false),
+                p2p_only,
+            );
 
             route.feature_flag = item.feature_flag;
 
@@ -4865,9 +4945,11 @@ impl Route for PeerRoute {
     }
 
     async fn list_routes(&self) -> Vec<CoreRouteInfo> {
-        self.service_impl
-            .route_table
-            .list_routes(self.my_peer_id, &self.service_impl.route_table_with_cost)
+        self.service_impl.route_table.list_routes(
+            self.my_peer_id,
+            &self.service_impl.route_table_with_cost,
+            self.context.flags().p2p_only,
+        )
     }
 
     async fn list_proxy_cidrs(&self) -> BTreeSet<Ipv4Cidr> {
@@ -6980,6 +7062,121 @@ mod tests {
             ),
             (3, 1, 10, Some(215))
         );
+    }
+
+    #[test]
+    fn quality_route_diagnostics() {
+        use crate::proto::api::instance::Route as ApiRoute;
+        use crate::proto::common::{RouteQuality, RouteQualityFallbackReason, RouteQualityPolicy};
+
+        let local = Some(quality_local_profile());
+        let ospf = triangle_ospf(1);
+        let route_to_3 = |calc: &StubQualityCalculator,
+                          local_profile: Option<QualityProfile>,
+                          p2p_only: bool| {
+            let least_hop = OspfRouteTable::new();
+            least_hop.build_from_snapshot(1, &ospf, NextHopPolicy::LeastHop, calc, local_profile);
+            let weighted = build_weighted(1, &ospf, calc, local_profile);
+            let routes = least_hop.list_routes(1, &weighted, p2p_only);
+            // The legacy self row is never listed as a remote route.
+            assert!(routes.iter().all(|route| route.peer_id != 1));
+            routes.into_iter().find(|route| route.peer_id == 3).unwrap()
+        };
+
+        // Active quality: relay via B at 50 points / 40 ms beats the
+        // direct 10 ms / 10% loss edge (215 points) that the least-hop
+        // table still selects.
+        let rows = triangle_rows(1000);
+        let calc = StubQualityCalculator::fresh(&rows);
+        let route = route_to_3(&calc, local, false);
+        assert_eq!(
+            (route.next_hop_peer_id, route.cost, route.path_latency),
+            (3, 1, 10)
+        );
+        assert_eq!(route.next_hop_peer_id_latency_first, Some(2));
+        assert_eq!(route.cost_latency_first, Some(2));
+        assert_eq!(route.path_latency_latency_first, Some(40));
+        let expected = RouteQuality {
+            policy: RouteQualityPolicy::Quality as i32,
+            fallback_reason: RouteQualityFallbackReason::Unspecified as i32,
+            blocking_peer_id: None,
+            score: Some(50),
+            estimated_rtt: false,
+        };
+        assert_eq!(route.route_quality, Some(expected));
+
+        // Core -> API -> JSON preserves the diagnostics.
+        let api_route = ApiRoute::from(route.clone());
+        assert_eq!(api_route.route_quality, Some(expected));
+        assert_eq!(api_route.next_hop_peer_id_latency_first, Some(2));
+        assert_eq!(api_route.cost_latency_first, Some(2));
+        assert_eq!(api_route.path_latency_latency_first, Some(40));
+        let json = serde_json::to_value(&api_route).unwrap();
+        // uint64 follows the proto JSON mapping (string form).
+        assert_eq!(json["route_quality"]["score"], serde_json::json!("50"));
+        assert_eq!(
+            json["route_quality"]["policy"],
+            serde_json::json!("ROUTE_QUALITY_POLICY_QUALITY")
+        );
+        assert_eq!(json["next_hop_peer_id_latency_first"], serde_json::json!(2));
+        assert_eq!(json["cost_latency_first"], serde_json::json!(2));
+        assert_eq!(json["path_latency_latency_first"], serde_json::json!(40));
+        assert!(
+            !json["route_quality"]
+                .as_object()
+                .unwrap()
+                .contains_key("blocking_peer_id")
+        );
+
+        // Mismatched profile on B: latency-first fallback names the
+        // blocking peer and carries no quality score.
+        let mut mismatched = triangle_rows(1000);
+        mismatched[1].1.quality_profile = Some(wire_profile(3));
+        let calc = StubQualityCalculator::fresh(&mismatched);
+        let route = route_to_3(&calc, local, false);
+        assert_eq!(
+            route.route_quality,
+            Some(RouteQuality {
+                policy: RouteQualityPolicy::LatencyFirst as i32,
+                fallback_reason: RouteQualityFallbackReason::MismatchedProfile as i32,
+                blocking_peer_id: Some(2),
+                score: None,
+                estimated_rtt: false,
+            })
+        );
+        assert_eq!(route.next_hop_peer_id_latency_first, Some(3));
+        assert_eq!(route.cost_latency_first, Some(1));
+        assert_eq!(route.path_latency_latency_first, Some(10));
+        let json = serde_json::to_value(ApiRoute::from(route)).unwrap();
+        assert_eq!(
+            json["route_quality"]["blocking_peer_id"],
+            serde_json::json!(2)
+        );
+        assert_eq!(
+            json["route_quality"]["fallback_reason"],
+            serde_json::json!("ROUTE_QUALITY_FALLBACK_REASON_MISMATCHED_PROFILE")
+        );
+
+        // p2p_only suppresses weighted forwarding: the hypothetical
+        // quality route must not be reported as used.
+        let rows = triangle_rows(1000);
+        let calc = StubQualityCalculator::fresh(&rows);
+        let route = route_to_3(&calc, local, true);
+        assert_eq!(
+            route.route_quality,
+            Some(RouteQuality {
+                policy: RouteQualityPolicy::P2pOnly as i32,
+                fallback_reason: RouteQualityFallbackReason::P2pOnly as i32,
+                blocking_peer_id: None,
+                score: None,
+                estimated_rtt: false,
+            })
+        );
+
+        // Quality disabled locally: no diagnostics, legacy route only.
+        let route = route_to_3(&calc, None, false);
+        assert_eq!(route.route_quality, None);
+        assert_eq!(route.next_hop_peer_id_latency_first, Some(3));
     }
 
     #[test]

@@ -178,6 +178,7 @@ impl From<RoutePeerInfo> for crate::core_peer::peer::Route {
             ipv6_addr: val.ipv6_addr,
             public_ipv6_addr: val.ipv6_public_addr_lease,
             ipv6_public_addr_prefix: val.ipv6_public_addr_prefix,
+            route_quality: None,
         }
     }
 }
@@ -223,6 +224,7 @@ impl From<RoutePeerInfo> for crate::api::instance::Route {
             ipv6_addr: val.ipv6_addr,
             public_ipv6_addr: val.ipv6_public_addr_lease,
             ipv6_public_addr_prefix: val.ipv6_public_addr_prefix,
+            route_quality: None,
         }
     }
 }

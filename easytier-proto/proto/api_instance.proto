@@ -83,6 +83,8 @@ message Route {
   common.Ipv6Inet ipv6_addr = 15;
   common.Ipv6Inet public_ipv6_addr = 16;
   common.Ipv6Inet ipv6_public_addr_prefix = 17;
+
+  optional common.RouteQuality route_quality = 18;
 }
 
 message PeerRoutePair {

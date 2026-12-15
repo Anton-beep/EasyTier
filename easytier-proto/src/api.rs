@@ -140,6 +140,7 @@ pub mod instance {
                 ipv6_addr: value.ipv6_addr,
                 public_ipv6_addr: value.public_ipv6_addr,
                 ipv6_public_addr_prefix: value.ipv6_public_addr_prefix,
+                route_quality: value.route_quality,
             }
         }
     }
@@ -486,6 +487,62 @@ mod tests {
             )
             .await;
         assert!(ret.is_err());
+    }
+
+    #[cfg(feature = "json-rpc")]
+    #[test]
+    fn quality_route_quality_wire_and_json() {
+        use super::instance::Route as ApiRoute;
+        use crate::proto::common::{RouteQuality, RouteQualityFallbackReason, RouteQualityPolicy};
+
+        let quality = RouteQuality {
+            policy: RouteQualityPolicy::Quality as i32,
+            fallback_reason: RouteQualityFallbackReason::Unspecified as i32,
+            blocking_peer_id: None,
+            score: Some(50),
+            estimated_rtt: false,
+        };
+        let core = crate::core_peer::peer::Route {
+            peer_id: 3,
+            next_hop_peer_id_latency_first: Some(2),
+            cost_latency_first: Some(2),
+            path_latency_latency_first: Some(40),
+            route_quality: Some(quality.clone()),
+            ..Default::default()
+        };
+        let api = ApiRoute::from(core.clone());
+        assert_eq!(api.route_quality, Some(quality));
+        assert_eq!(api.next_hop_peer_id_latency_first, Some(2));
+        assert_eq!(api.cost_latency_first, Some(2));
+        assert_eq!(api.path_latency_latency_first, Some(40));
+
+        // Wire round trip on both Route messages preserves the score.
+        let api_decoded =
+            ApiRoute::decode(api.encode_to_vec().as_slice()).expect("api route payload");
+        assert_eq!(api_decoded.route_quality, core.route_quality);
+        let core_decoded = crate::core_peer::peer::Route::decode(core.encode_to_vec().as_slice())
+            .expect("core route payload");
+        assert_eq!(core_decoded.route_quality, core.route_quality);
+
+        let json = serde_json::to_value(&api).unwrap();
+        // uint64 follows the proto JSON mapping (string form).
+        assert_eq!(json["route_quality"]["score"], serde_json::json!("50"));
+        assert_eq!(
+            json["route_quality"]["policy"],
+            serde_json::json!("ROUTE_QUALITY_POLICY_QUALITY")
+        );
+
+        // A legacy payload without tag 18 still renders unchanged.
+        let mut legacy = ApiRoute::from(crate::core_peer::peer::Route {
+            peer_id: 3,
+            ..Default::default()
+        });
+        legacy.route_quality = None;
+        let decoded = ApiRoute::decode(legacy.encode_to_vec().as_slice()).expect("legacy payload");
+        assert_eq!(decoded.peer_id, 3);
+        assert_eq!(decoded.route_quality, None);
+        let json = serde_json::to_value(&decoded).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("route_quality"));
     }
 
     #[test]

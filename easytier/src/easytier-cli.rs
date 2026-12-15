@@ -73,7 +73,10 @@ use easytier::{
                 WebClientServiceClientFactory,
             },
         },
-        common::{NatType, PortForwardConfigPb, SocketType},
+        common::{
+            NatType, PortForwardConfigPb, RouteQuality, RouteQualityFallbackReason,
+            RouteQualityPolicy, SocketType,
+        },
         peer_rpc::{
             GetGlobalPeerMapRequest, PeerCenterRpc, PeerCenterRpcClientFactory, PeerIdentityType,
             SecureAuthLevel,
@@ -1054,6 +1057,202 @@ mod tests {
         assert!(total_width <= 79);
     }
 
+    #[test]
+    fn quality_cli() {
+        use easytier::proto::common::{
+            RouteQuality, RouteQualityFallbackReason, RouteQualityPolicy,
+        };
+
+        fn route_data(quality: Option<RouteQuality>, legacy: bool) -> RouteListData {
+            let mut peer3 = credential_route(3, "10.252.0.3/24");
+            peer3.next_hop_peer_id = 3;
+            peer3.cost = 1;
+            peer3.path_latency = 10;
+            peer3.next_hop_peer_id_latency_first = Some(2);
+            peer3.cost_latency_first = Some(2);
+            peer3.path_latency_latency_first = Some(40);
+            peer3.route_quality = quality;
+            let mut peer2 = credential_route(2, "10.252.0.2/24");
+            peer2.next_hop_peer_id = 2;
+            peer2.cost = 1;
+            if legacy {
+                peer3.route_quality = None;
+            }
+            RouteListData {
+                node_info: NodeInfo {
+                    peer_id: 1,
+                    ipv4_addr: "10.252.0.1/24".to_owned(),
+                    hostname: "self".to_owned(),
+                    version: "test".to_owned(),
+                    ..Default::default()
+                },
+                peer_routes: vec![
+                    PeerRoutePair {
+                        route: Some(peer2),
+                        peer: None,
+                    },
+                    PeerRoutePair {
+                        route: Some(peer3),
+                        peer: None,
+                    },
+                ],
+            }
+        }
+
+        let quality = RouteQuality {
+            policy: RouteQualityPolicy::Quality as i32,
+            fallback_reason: RouteQualityFallbackReason::Unspecified as i32,
+            blocking_peer_id: None,
+            score: Some(50),
+            estimated_rtt: false,
+        };
+        let data = route_data(Some(quality), false);
+        let items = build_quality_route_table_items(&data);
+        // Self row keeps its legacy zeros.
+        assert_eq!((items[0].path_len, items[0].path_latency), (0, 0));
+        assert_eq!(items[0].quality_policy, "-");
+        let row = items.iter().find(|item| item.hostname == "peer-3").unwrap();
+        assert_eq!(row.quality_policy, "quality");
+        assert_eq!(row.quality_score, "50 points");
+        assert!(!row.quality_score.contains("ms"));
+        assert_eq!(row.quality_rtt_ms, "40 ms");
+        assert_eq!(row.path_latency, 10);
+        assert_eq!(row.path_latency_lat_first, 40);
+        let json = serde_json::to_value(&items).unwrap();
+        let row_json = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["hostname"] == "peer-3")
+            .unwrap();
+        assert_eq!(row_json["quality_score"], serde_json::json!("50 points"));
+        assert_eq!(row_json["quality_policy"], serde_json::json!("quality"));
+
+        // Estimated weighted RTT is marked, in both human and JSON.
+        let mut estimated = quality;
+        estimated.estimated_rtt = true;
+        let items = build_quality_route_table_items(&route_data(Some(estimated), false));
+        let row = items.iter().find(|item| item.hostname == "peer-3").unwrap();
+        assert_eq!(row.quality_rtt_ms, "40 ms (est.)");
+        assert_eq!(row.quality_score, "50 points");
+
+        // Fallback names the reason and blocking peer, without a score.
+        let fallback = RouteQuality {
+            policy: RouteQualityPolicy::LatencyFirst as i32,
+            fallback_reason: RouteQualityFallbackReason::MismatchedProfile as i32,
+            blocking_peer_id: Some(2),
+            score: None,
+            estimated_rtt: false,
+        };
+        let items = build_quality_route_table_items(&route_data(Some(fallback), false));
+        let row = items.iter().find(|item| item.hostname == "peer-3").unwrap();
+        assert!(row.quality_policy.contains("latency-first"));
+        assert!(row.quality_policy.contains("mismatched-profile"));
+        assert!(row.quality_policy.contains("peer 2"));
+        assert_eq!(row.quality_score, "-");
+        assert_eq!(row.quality_rtt_ms, "40 ms");
+
+        // p2p-only: the hypothetical weighted route is not shown used.
+        let p2p = RouteQuality {
+            policy: RouteQualityPolicy::P2pOnly as i32,
+            fallback_reason: RouteQualityFallbackReason::P2pOnly as i32,
+            blocking_peer_id: None,
+            score: None,
+            estimated_rtt: false,
+        };
+        let items = build_quality_route_table_items(&route_data(Some(p2p), false));
+        let row = items.iter().find(|item| item.hostname == "peer-3").unwrap();
+        assert_eq!(row.quality_policy, "p2p-only");
+        assert_eq!(row.quality_score, "-");
+        assert_eq!(row.quality_rtt_ms, "-");
+
+        // Legacy payloads (no quality) keep the legacy row values.
+        let data = route_data(None, true);
+        let items = build_route_table_items(&data);
+        let row = items.iter().find(|item| item.hostname == "peer-3").unwrap();
+        assert_eq!((row.path_len, row.path_latency), (1, 10));
+        assert_eq!(row.path_len_lat_first, 2);
+        assert_eq!(row.path_latency_lat_first, 40);
+        let headers = <RouteTableItem as tabled::Tabled>::headers();
+        assert!(
+            !headers
+                .iter()
+                .any(|header| header.as_ref().contains("quality"))
+        );
+
+        // Peer-center: legacy minimum stays distinguishable from the
+        // selected link, and probe loss is never invented as measured 0.
+        let direct = PeerCenterDirectPeerData {
+            node_id: "2".to_owned(),
+            hostname: "peer-2".to_owned(),
+            ipv4: "10.252.0.2/24".to_owned(),
+            latency_ms: 10,
+            quality_rtt_ms: Some(25),
+            loss_rate_bps: Some(0),
+        };
+        assert_eq!(
+            format_peer_center_direct_peer(&direct),
+            "2(peer-2[10.252.0.2/24]): 10ms (selected 25ms, probe loss 0.0%)"
+        );
+        let mut direct = direct.clone();
+        direct.loss_rate_bps = None;
+        let rendered = format_peer_center_direct_peer(&direct);
+        assert!(rendered.contains("unknown"));
+        assert!(!rendered.contains("0.0%"));
+        direct.loss_rate_bps = Some(1000);
+        assert!(format_peer_center_direct_peer(&direct).contains("probe loss 10.0%"));
+        assert_eq!(format_probe_loss_bps(Some(0)), "0.0%");
+        assert_eq!(format_probe_loss_bps(None), "unknown");
+
+        let legacy_direct = PeerCenterDirectPeerData {
+            quality_rtt_ms: None,
+            loss_rate_bps: None,
+            ..direct.clone()
+        };
+        assert_eq!(
+            format_peer_center_direct_peer(&legacy_direct),
+            "2(peer-2[10.252.0.2/24]): 10ms"
+        );
+        let row = PeerCenterRowData {
+            node_id: "1".to_owned(),
+            hostname: "self".to_owned(),
+            ipv4: String::new(),
+            direct_peers: vec![PeerCenterDirectPeerData {
+                loss_rate_bps: Some(0),
+                ..direct.clone()
+            }],
+            quality_profile: Some(PeerCenterQualityProfileData {
+                version: 1,
+                weight: 2,
+                hop_penalty: 5,
+            }),
+        };
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            json["direct_peers"][0]["loss_rate_bps"],
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            json["direct_peers"][0]["quality_rtt_ms"],
+            serde_json::json!(25)
+        );
+        assert_eq!(json["direct_peers"][0]["latency_ms"], serde_json::json!(10));
+        assert_eq!(json["quality_profile"]["weight"], serde_json::json!(2));
+        let legacy_row = PeerCenterRowData {
+            direct_peers: vec![legacy_direct],
+            quality_profile: None,
+            ..row
+        };
+        let json = serde_json::to_value(&legacy_row).unwrap();
+        assert!(
+            !json["direct_peers"][0]
+                .as_object()
+                .unwrap()
+                .contains_key("loss_rate_bps")
+        );
+        assert!(!json.as_object().unwrap().contains_key("quality_profile"));
+    }
+
     fn parse_install_core_args(argv: &[&str]) -> Vec<OsString> {
         let cli = Cli::try_parse_from(argv).expect("failed to parse cli");
         let SubCommand::Service(service_args) = cli.sub_command else {
@@ -1138,6 +1337,280 @@ struct RouteListData {
     peer_routes: Vec<PeerRoutePair>,
 }
 
+#[derive(tabled::Tabled, serde::Serialize)]
+struct RouteTableItem {
+    ipv4: String,
+    hostname: String,
+    #[tabled(display("format_proxy_cidrs"))]
+    proxy_cidrs: String,
+    next_hop_ipv4: String,
+    next_hop_hostname: String,
+    next_hop_lat: f64,
+    path_len: i32,
+    path_latency: i32,
+    next_hop_ipv4_lat_first: String,
+    next_hop_hostname_lat_first: String,
+    path_len_lat_first: i32,
+    path_latency_lat_first: i32,
+    version: String,
+}
+
+/// Route rows extended with quality diagnostics. Only used when at
+/// least one route carries quality information, so legacy payloads
+/// keep the exact legacy table and JSON shapes.
+#[derive(tabled::Tabled, serde::Serialize)]
+struct QualityRouteTableItem {
+    ipv4: String,
+    hostname: String,
+    #[tabled(display("format_proxy_cidrs"))]
+    proxy_cidrs: String,
+    next_hop_ipv4: String,
+    next_hop_hostname: String,
+    next_hop_lat: f64,
+    path_len: i32,
+    path_latency: i32,
+    next_hop_ipv4_lat_first: String,
+    next_hop_hostname_lat_first: String,
+    path_len_lat_first: i32,
+    path_latency_lat_first: i32,
+    version: String,
+    quality_policy: String,
+    quality_score: String,
+    quality_rtt_ms: String,
+}
+
+struct RouteRow {
+    item: RouteTableItem,
+    quality_policy: String,
+    quality_score: String,
+    quality_rtt_ms: String,
+}
+
+impl From<RouteRow> for QualityRouteTableItem {
+    fn from(row: RouteRow) -> Self {
+        let item = row.item;
+        Self {
+            ipv4: item.ipv4,
+            hostname: item.hostname,
+            proxy_cidrs: item.proxy_cidrs,
+            next_hop_ipv4: item.next_hop_ipv4,
+            next_hop_hostname: item.next_hop_hostname,
+            next_hop_lat: item.next_hop_lat,
+            path_len: item.path_len,
+            path_latency: item.path_latency,
+            next_hop_ipv4_lat_first: item.next_hop_ipv4_lat_first,
+            next_hop_hostname_lat_first: item.next_hop_hostname_lat_first,
+            path_len_lat_first: item.path_len_lat_first,
+            path_latency_lat_first: item.path_latency_lat_first,
+            version: item.version,
+            quality_policy: row.quality_policy,
+            quality_score: row.quality_score,
+            quality_rtt_ms: row.quality_rtt_ms,
+        }
+    }
+}
+
+const ROUTE_QUALITY_DROP_COLUMNS: &[&str] = &["quality_policy", "quality_score", "quality_rtt_ms"];
+
+fn route_list_has_quality(data: &RouteListData) -> bool {
+    data.peer_routes.iter().any(|pair| {
+        pair.route
+            .as_ref()
+            .is_some_and(|route| route.route_quality.is_some())
+    })
+}
+
+fn route_quality_policy(quality: &RouteQuality) -> RouteQualityPolicy {
+    RouteQualityPolicy::try_from(quality.policy).unwrap_or_default()
+}
+
+fn format_route_quality_policy(quality: &RouteQuality) -> String {
+    let policy = route_quality_policy(quality);
+    let policy_name = match policy {
+        RouteQualityPolicy::Quality => "quality",
+        RouteQualityPolicy::LatencyFirst => "latency-first",
+        RouteQualityPolicy::P2pOnly => "p2p-only",
+        RouteQualityPolicy::LeastHop => "least-hop",
+        _ => "unspecified",
+    };
+    if matches!(policy, RouteQualityPolicy::P2pOnly) {
+        return policy_name.to_string();
+    }
+    let fallback =
+        RouteQualityFallbackReason::try_from(quality.fallback_reason).unwrap_or_default();
+    if matches!(fallback, RouteQualityFallbackReason::Unspecified) {
+        return policy_name.to_string();
+    }
+    let fallback_name = match fallback {
+        RouteQualityFallbackReason::Disabled => "disabled",
+        RouteQualityFallbackReason::MissingMap => "missing-map",
+        RouteQualityFallbackReason::StaleMap => "stale-map",
+        RouteQualityFallbackReason::MissingProfile => "missing-profile",
+        RouteQualityFallbackReason::UnsupportedProfile => "unsupported-profile",
+        RouteQualityFallbackReason::MismatchedProfile => "mismatched-profile",
+        RouteQualityFallbackReason::P2pOnly => "p2p-only",
+        _ => "unspecified",
+    };
+    let mut rendered = format!("{policy_name} (fallback: {fallback_name}");
+    if let Some(blocking_peer_id) = quality.blocking_peer_id {
+        rendered.push_str(&format!(", blocking peer {blocking_peer_id}"));
+    }
+    rendered.push(')');
+    rendered
+}
+
+fn format_route_quality_score(quality: Option<&RouteQuality>) -> String {
+    let Some(quality) = quality else {
+        return "-".to_string();
+    };
+    if !matches!(route_quality_policy(quality), RouteQualityPolicy::Quality) {
+        return "-".to_string();
+    }
+    quality
+        .score
+        .map(|score| format!("{score} points"))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn format_route_quality_rtt(route: &ApiRoute) -> String {
+    let Some(quality) = route.route_quality.as_ref() else {
+        return "-".to_string();
+    };
+    // Only a policy actually in effect gets a used weighted RTT; a
+    // p2p-only route must not present the hypothetical path as used.
+    if !matches!(
+        route_quality_policy(quality),
+        RouteQualityPolicy::Quality | RouteQualityPolicy::LatencyFirst
+    ) {
+        return "-".to_string();
+    }
+    route
+        .path_latency_latency_first
+        .map(|latency| {
+            if quality.estimated_rtt {
+                format!("{latency} ms (est.)")
+            } else {
+                format!("{latency} ms")
+            }
+        })
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn build_route_rows(data: &RouteListData) -> Vec<RouteRow> {
+    let mut rows = vec![RouteRow {
+        item: RouteTableItem {
+            ipv4: data.node_info.ipv4_addr.clone(),
+            hostname: data.node_info.hostname.clone(),
+            proxy_cidrs: data.node_info.proxy_cidrs.join(", "),
+            next_hop_ipv4: "-".to_string(),
+            next_hop_hostname: "Local".to_string(),
+            next_hop_lat: 0.0,
+            path_len: 0,
+            path_latency: 0,
+            next_hop_ipv4_lat_first: "-".to_string(),
+            next_hop_hostname_lat_first: "Local".to_string(),
+            path_len_lat_first: 0,
+            path_latency_lat_first: 0,
+            version: data.node_info.version.clone(),
+        },
+        quality_policy: "-".to_string(),
+        quality_score: "-".to_string(),
+        quality_rtt_ms: "-".to_string(),
+    }];
+
+    for p in data.peer_routes.iter() {
+        let Some(next_hop_pair) = data.peer_routes.iter().find(|pair| {
+            pair.route.clone().unwrap_or_default().peer_id
+                == p.route.clone().unwrap_or_default().next_hop_peer_id
+        }) else {
+            continue;
+        };
+
+        let next_hop_pair_latency_first = data.peer_routes.iter().find(|pair| {
+            pair.route.clone().unwrap_or_default().peer_id
+                == p.route
+                    .clone()
+                    .unwrap_or_default()
+                    .next_hop_peer_id_latency_first
+                    .unwrap_or_default()
+        });
+
+        let route = p.route.clone().unwrap_or_default();
+        let quality_policy = route
+            .route_quality
+            .as_ref()
+            .map(format_route_quality_policy)
+            .unwrap_or_else(|| "-".to_string());
+        let quality_score = format_route_quality_score(route.route_quality.as_ref());
+        let quality_rtt_ms = format_route_quality_rtt(&route);
+        rows.push(RouteRow {
+            item: RouteTableItem {
+                ipv4: route.ipv4_addr.map(|ip| ip.to_string()).unwrap_or_default(),
+                hostname: route.hostname.clone(),
+                proxy_cidrs: route.proxy_cidrs.clone().join(","),
+                next_hop_ipv4: if route.cost == 1 {
+                    "DIRECT".to_string()
+                } else {
+                    next_hop_pair
+                        .route
+                        .clone()
+                        .unwrap_or_default()
+                        .ipv4_addr
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_default()
+                },
+                next_hop_hostname: if route.cost == 1 {
+                    "DIRECT".to_string()
+                } else {
+                    next_hop_pair.route.clone().unwrap_or_default().hostname
+                },
+                next_hop_lat: next_hop_pair.get_latency_ms().unwrap_or(0.0),
+                path_len: route.cost,
+                path_latency: route.path_latency,
+                next_hop_ipv4_lat_first: if route.cost_latency_first.unwrap_or_default() == 1 {
+                    "DIRECT".to_string()
+                } else {
+                    next_hop_pair_latency_first
+                        .map(|pair| pair.route.clone().unwrap_or_default().ipv4_addr)
+                        .unwrap_or_default()
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_default()
+                },
+                next_hop_hostname_lat_first: if route.cost_latency_first.unwrap_or_default() == 1 {
+                    "DIRECT".to_string()
+                } else {
+                    next_hop_pair_latency_first
+                        .map(|pair| pair.route.clone().unwrap_or_default().hostname)
+                        .unwrap_or_default()
+                },
+                path_latency_lat_first: route.path_latency_latency_first.unwrap_or_default(),
+                path_len_lat_first: route.cost_latency_first.unwrap_or_default(),
+                version: if route.version.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    route.version
+                },
+            },
+            quality_policy,
+            quality_score,
+            quality_rtt_ms,
+        });
+    }
+
+    rows
+}
+
+fn build_route_table_items(data: &RouteListData) -> Vec<RouteTableItem> {
+    build_route_rows(data)
+        .into_iter()
+        .map(|row| row.item)
+        .collect()
+}
+
+fn build_quality_route_table_items(data: &RouteListData) -> Vec<QualityRouteTableItem> {
+    build_route_rows(data).into_iter().map(Into::into).collect()
+}
+
 struct PeerIpv6DataRaw {
     node_info: NodeInfo,
     routes: Vec<ApiRoute>,
@@ -1150,14 +1623,57 @@ struct PeerCenterRowData {
     hostname: String,
     ipv4: String,
     direct_peers: Vec<PeerCenterDirectPeerData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality_profile: Option<PeerCenterQualityProfileData>,
 }
 
 #[derive(serde::Serialize)]
+struct PeerCenterQualityProfileData {
+    version: u32,
+    weight: u32,
+    hop_penalty: u32,
+}
+
+#[derive(Clone, serde::Serialize)]
 struct PeerCenterDirectPeerData {
     node_id: String,
     hostname: String,
     ipv4: String,
+    // Legacy cross-connection minimum RTT (ms); the selected link's
+    // RTT below is a different sample and must not be conflated.
     latency_ms: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality_rtt_ms: Option<i32>,
+    // Probe loss in basis points; absent means unknown, never zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loss_rate_bps: Option<u32>,
+}
+
+/// Probe loss from basis points: measured zero renders as `0.0%`,
+/// unknown loss renders as `unknown` (never an invented zero).
+fn format_probe_loss_bps(loss_rate_bps: Option<u32>) -> String {
+    match loss_rate_bps {
+        Some(bps) => format!("{:.1}%", f64::from(bps) / 100.0),
+        None => "unknown".to_string(),
+    }
+}
+
+fn format_peer_center_direct_peer(peer: &PeerCenterDirectPeerData) -> String {
+    let base = format!(
+        "{}({}[{}]): {}ms",
+        peer.node_id, peer.hostname, peer.ipv4, peer.latency_ms,
+    );
+    match (peer.quality_rtt_ms, peer.loss_rate_bps) {
+        (None, None) => base,
+        (Some(quality_rtt_ms), loss_rate_bps) => format!(
+            "{base} (selected {quality_rtt_ms}ms, probe loss {})",
+            format_probe_loss_bps(loss_rate_bps)
+        ),
+        (None, Some(loss_rate_bps)) => format!(
+            "{base} (selected RTT unknown, probe loss {})",
+            format_probe_loss_bps(Some(loss_rate_bps))
+        ),
+    }
 }
 
 impl<'a> CommandHandler<'a> {
@@ -1752,8 +2268,17 @@ impl<'a> CommandHandler<'a> {
                             .map(|x| x.ipv4.clone())
                             .unwrap_or_default(),
                         latency_ms: v.latency_ms,
+                        quality_rtt_ms: v.quality_rtt_ms,
+                        loss_rate_bps: v.loss_rate_bps,
                     })
                     .collect(),
+                quality_profile: directs.quality_profile.as_ref().map(|profile| {
+                    PeerCenterQualityProfileData {
+                        version: profile.version,
+                        weight: profile.weight,
+                        hop_penalty: profile.hop_penalty,
+                    }
+                }),
             })
             .collect())
     }
@@ -2258,116 +2783,6 @@ impl<'a> CommandHandler<'a> {
     }
 
     async fn handle_route_list(&self) -> Result<(), Error> {
-        #[derive(tabled::Tabled, serde::Serialize)]
-        struct RouteTableItem {
-            ipv4: String,
-            hostname: String,
-            #[tabled(display("format_proxy_cidrs"))]
-            proxy_cidrs: String,
-
-            next_hop_ipv4: String,
-            next_hop_hostname: String,
-            next_hop_lat: f64,
-            path_len: i32,
-            path_latency: i32,
-
-            next_hop_ipv4_lat_first: String,
-            next_hop_hostname_lat_first: String,
-            path_len_lat_first: i32,
-            path_latency_lat_first: i32,
-
-            version: String,
-        }
-
-        let build_items = |data: &RouteListData| {
-            let mut items = vec![RouteTableItem {
-                ipv4: data.node_info.ipv4_addr.clone(),
-                hostname: data.node_info.hostname.clone(),
-                proxy_cidrs: data.node_info.proxy_cidrs.join(", "),
-                next_hop_ipv4: "-".to_string(),
-                next_hop_hostname: "Local".to_string(),
-                next_hop_lat: 0.0,
-                path_len: 0,
-                path_latency: 0,
-                next_hop_ipv4_lat_first: "-".to_string(),
-                next_hop_hostname_lat_first: "Local".to_string(),
-                path_len_lat_first: 0,
-                path_latency_lat_first: 0,
-                version: data.node_info.version.clone(),
-            }];
-
-            for p in data.peer_routes.iter() {
-                let Some(next_hop_pair) = data.peer_routes.iter().find(|pair| {
-                    pair.route.clone().unwrap_or_default().peer_id
-                        == p.route.clone().unwrap_or_default().next_hop_peer_id
-                }) else {
-                    continue;
-                };
-
-                let next_hop_pair_latency_first = data.peer_routes.iter().find(|pair| {
-                    pair.route.clone().unwrap_or_default().peer_id
-                        == p.route
-                            .clone()
-                            .unwrap_or_default()
-                            .next_hop_peer_id_latency_first
-                            .unwrap_or_default()
-                });
-
-                let route = p.route.clone().unwrap_or_default();
-                items.push(RouteTableItem {
-                    ipv4: route.ipv4_addr.map(|ip| ip.to_string()).unwrap_or_default(),
-                    hostname: route.hostname.clone(),
-                    proxy_cidrs: route.proxy_cidrs.clone().join(","),
-                    next_hop_ipv4: if route.cost == 1 {
-                        "DIRECT".to_string()
-                    } else {
-                        next_hop_pair
-                            .route
-                            .clone()
-                            .unwrap_or_default()
-                            .ipv4_addr
-                            .map(|ip| ip.to_string())
-                            .unwrap_or_default()
-                    },
-                    next_hop_hostname: if route.cost == 1 {
-                        "DIRECT".to_string()
-                    } else {
-                        next_hop_pair.route.clone().unwrap_or_default().hostname
-                    },
-                    next_hop_lat: next_hop_pair.get_latency_ms().unwrap_or(0.0),
-                    path_len: route.cost,
-                    path_latency: route.path_latency,
-                    next_hop_ipv4_lat_first: if route.cost_latency_first.unwrap_or_default() == 1 {
-                        "DIRECT".to_string()
-                    } else {
-                        next_hop_pair_latency_first
-                            .map(|pair| pair.route.clone().unwrap_or_default().ipv4_addr)
-                            .unwrap_or_default()
-                            .map(|ip| ip.to_string())
-                            .unwrap_or_default()
-                    },
-                    next_hop_hostname_lat_first: if route.cost_latency_first.unwrap_or_default()
-                        == 1
-                    {
-                        "DIRECT".to_string()
-                    } else {
-                        next_hop_pair_latency_first
-                            .map(|pair| pair.route.clone().unwrap_or_default().hostname)
-                            .unwrap_or_default()
-                    },
-                    path_latency_lat_first: route.path_latency_latency_first.unwrap_or_default(),
-                    path_len_lat_first: route.cost_latency_first.unwrap_or_default(),
-                    version: if route.version.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        route.version
-                    },
-                });
-            }
-
-            items
-        };
-
         let results = self
             .collect_instance_results(|handler| Box::pin(handler.fetch_route_list_data()))
             .await?;
@@ -2379,20 +2794,46 @@ impl<'a> CommandHandler<'a> {
             return self.print_json_results(
                 results
                     .into_iter()
-                    .map(|result| result.map(|data| build_items(&data)))
+                    .map(|result| {
+                        result.map(|data| {
+                            if route_list_has_quality(&data) {
+                                serde_json::to_value(build_quality_route_table_items(&data))
+                                    .unwrap_or(serde_json::Value::Null)
+                            } else {
+                                serde_json::to_value(build_route_table_items(&data))
+                                    .unwrap_or(serde_json::Value::Null)
+                            }
+                        })
+                    })
                     .collect(),
             );
         }
 
         self.print_results(&results, |data| {
-            let items = build_items(data);
-            print_output(
-                &items,
-                self.output_format,
-                ROUTE_OPTIONAL_COLUMNS,
-                ROUTE_DROP_COLUMNS,
-                self.no_trunc,
-            )
+            if route_list_has_quality(data) {
+                let items = build_quality_route_table_items(data);
+                let drop_columns = ROUTE_DROP_COLUMNS
+                    .iter()
+                    .chain(ROUTE_QUALITY_DROP_COLUMNS.iter())
+                    .copied()
+                    .collect::<Vec<_>>();
+                print_output(
+                    &items,
+                    self.output_format,
+                    ROUTE_OPTIONAL_COLUMNS,
+                    &drop_columns,
+                    self.no_trunc,
+                )
+            } else {
+                let items = build_route_table_items(data);
+                print_output(
+                    &items,
+                    self.output_format,
+                    ROUTE_OPTIONAL_COLUMNS,
+                    ROUTE_DROP_COLUMNS,
+                    self.no_trunc,
+                )
+            }
         })
     }
 
@@ -3163,12 +3604,7 @@ impl<'a> CommandHandler<'a> {
                     direct_peers_str: row
                         .direct_peers
                         .iter()
-                        .map(|x| {
-                            format!(
-                                "{}({}[{}]): {}ms",
-                                x.node_id, x.hostname, x.ipv4, x.latency_ms,
-                            )
-                        })
+                        .map(format_peer_center_direct_peer)
                         .collect::<Vec<_>>()
                         .join("\n"),
                 })

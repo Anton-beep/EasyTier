@@ -278,6 +278,38 @@ message PortForwardConfigPb {
 
 message ProxyDstInfo { SocketAddr dst_addr = 1; }
 
+enum RouteQualityPolicy {
+  ROUTE_QUALITY_POLICY_UNSPECIFIED = 0;
+  ROUTE_QUALITY_POLICY_LEAST_HOP = 1;
+  ROUTE_QUALITY_POLICY_LATENCY_FIRST = 2;
+  ROUTE_QUALITY_POLICY_QUALITY = 3;
+  ROUTE_QUALITY_POLICY_P2P_ONLY = 4;
+}
+
+enum RouteQualityFallbackReason {
+  ROUTE_QUALITY_FALLBACK_REASON_UNSPECIFIED = 0;
+  ROUTE_QUALITY_FALLBACK_REASON_DISABLED = 1;
+  ROUTE_QUALITY_FALLBACK_REASON_MISSING_MAP = 2;
+  ROUTE_QUALITY_FALLBACK_REASON_STALE_MAP = 3;
+  ROUTE_QUALITY_FALLBACK_REASON_MISSING_PROFILE = 4;
+  ROUTE_QUALITY_FALLBACK_REASON_UNSUPPORTED_PROFILE = 5;
+  ROUTE_QUALITY_FALLBACK_REASON_MISMATCHED_PROFILE = 6;
+  ROUTE_QUALITY_FALLBACK_REASON_P2P_ONLY = 7;
+}
+
+// Effective weighted-routing decision for one route. `score` is in
+// quality points along the selected weighted path, never milliseconds
+// or hops; it is present only when the quality policy is in effect.
+// `estimated_rtt` marks accumulated RTT that contains a provisional
+// estimate instead of a measured sample.
+message RouteQuality {
+  RouteQualityPolicy policy = 1;
+  RouteQualityFallbackReason fallback_reason = 2;
+  optional uint32 blocking_peer_id = 3;
+  optional uint64 score = 4;
+  bool estimated_rtt = 5;
+}
+
 message SecureModeConfig {
   bool enabled = 1; 
 
