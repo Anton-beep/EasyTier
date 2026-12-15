@@ -1526,13 +1526,14 @@ impl PeerConn {
     }
 
     pub fn get_stats(&self) -> PeerConnStats {
-        let mut latency_us = self.latency_stats.get_latency_us();
+        let latency_us = self.latency_stats.get_latency_us();
         #[cfg(test)]
-        if let Some(sample) = self.quality_sample_override_for_test.load_full() {
-            // Keep the legacy whole-millisecond latency coherent with
-            // the frozen quality observation on the same connection.
-            latency_us = sample.rtt_us;
-        }
+        // Keep the legacy whole-millisecond latency coherent with
+        // the frozen quality observation on the same connection.
+        let latency_us = self
+            .quality_sample_override_for_test
+            .load_full()
+            .map_or(latency_us, |sample| sample.rtt_us);
         PeerConnStats {
             latency_us,
 

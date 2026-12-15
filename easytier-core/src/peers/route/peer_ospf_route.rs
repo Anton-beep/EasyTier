@@ -478,7 +478,45 @@ impl OspfRouteTable {
             );
             return;
         }
-        let start = *start_node;
+        // Canonical traversal order: rebuild the graph with nodes
+        // and edges sorted by peer id so the predecessor kept for
+        // an exact (points, hops, first-hop) tie -- and therefore
+        // the suffix RTT reconstructed below -- does not depend on
+        // snapshot node/adjacency insertion order. Ranking is
+        // unchanged: the cost tuple still decides every path.
+        let (canonical_graph, canonical_start) = {
+            let mut nodes: Vec<(NodeIndex, PeerId)> = graph
+                .node_references()
+                .map(|(idx, peer_id)| (idx, *peer_id))
+                .collect();
+            nodes.sort_by_key(|&(idx, peer_id)| (peer_id, idx.index()));
+            let mut canonical: Graph<PeerId, QualityEdge, Directed> = Graph::new();
+            let mut old_to_new: HashMap<NodeIndex, NodeIndex> = HashMap::new();
+            for (old_idx, peer_id) in &nodes {
+                old_to_new.insert(*old_idx, canonical.add_node(*peer_id));
+            }
+            let mut edges: Vec<(PeerId, PeerId, usize, NodeIndex, NodeIndex, QualityEdge)> =
+                Vec::new();
+            for edge_ref in graph.edge_references() {
+                let (src, dst) = (edge_ref.source(), edge_ref.target());
+                edges.push((
+                    *graph.node_weight(src).unwrap(),
+                    *graph.node_weight(dst).unwrap(),
+                    edge_ref.id().index(),
+                    src,
+                    dst,
+                    *edge_ref.weight(),
+                ));
+            }
+            edges.sort_by_key(|&(src, dst, edge_idx, _, _, _)| (src, dst, edge_idx));
+            for (_, _, _, src, dst, weight) in edges {
+                canonical.add_edge(old_to_new[&src], old_to_new[&dst], weight);
+            }
+            let start = old_to_new[start_node];
+            (canonical, start)
+        };
+        let graph = &canonical_graph;
+        let start = canonical_start;
         let (costs, next_hops, predecessors) = dijkstra_with_first_hop(graph, start, |e| {
             QualityPathCost::for_edge(e.weight(), e.source() == start)
         });
@@ -7635,5 +7673,83 @@ mod tests {
         assert_eq!(hop.quality_score, Some(i32::MAX as u64 + 20_020));
         assert!(hop.quality_score.unwrap() > i32::MAX as u64);
         assert_eq!(hop.path_latency, i32::MAX);
+    }
+
+    #[test]
+    fn quality_equal_suffix_rtt_stable_under_reversed_adjacency() {
+        // Two suffixes from first hop 2 to destination 5 tie on
+        // (points, hops, first_hop): via 3 costs 35+35 points at
+        // 30+30 ms; via 4 costs 35+35 points at 10+10 ms (316 bps
+        // loss adds 20 points per edge). Only the reconstructed RTT
+        // diagnostic differs, so both orderings must report the same
+        // path_latency.
+        let edge = |dst_peer_id: PeerId, points: u64, rtt_ms: u64| QualityEdge {
+            points,
+            rtt_ms,
+            estimated_rtt: false,
+            avoid_relay: false,
+            dst_peer_id,
+        };
+        // Directed edges in forward order; the second graph adds the
+        // same edges with each source's adjacency reversed.
+        let edges: [(PeerId, PeerId, u64, u64); 5] = [
+            (1, 2, 15, 10),
+            (2, 3, 35, 30),
+            (3, 5, 35, 30),
+            (2, 4, 35, 10),
+            (4, 5, 35, 10),
+        ];
+        let build = |reversed_adjacency: bool| {
+            let mut graph: Graph<PeerId, QualityEdge, Directed> = Graph::new();
+            let mut index = std::collections::HashMap::new();
+            for peer_id in [1, 2, 3, 4, 5] {
+                index.insert(peer_id, graph.add_node(peer_id));
+            }
+            let mut per_source: Vec<(PeerId, Vec<(PeerId, u64, u64)>)> = Vec::new();
+            for &(src, dst, points, rtt_ms) in &edges {
+                match per_source.iter_mut().find(|(s, _)| *s == src) {
+                    Some((_, group)) => group.push((dst, points, rtt_ms)),
+                    None => per_source.push((src, vec![(dst, points, rtt_ms)])),
+                }
+            }
+            for (src, group) in &per_source {
+                let reversed: Vec<_> = if reversed_adjacency {
+                    group.iter().rev().collect()
+                } else {
+                    group.iter().collect()
+                };
+                for &(dst, points, rtt_ms) in reversed.iter().copied() {
+                    graph.add_edge(index[src], index[&dst], edge(dst, points, rtt_ms));
+                }
+            }
+            let table = OspfRouteTable::new();
+            table.gen_next_hop_map_with_quality(&graph, &index[&1], 1, QualityMode::Active);
+            table.get_next_hop(5).unwrap()
+        };
+        let forward = build(false);
+        let reversed = build(true);
+        assert_eq!(
+            (
+                forward.next_hop_peer_id,
+                forward.path_len,
+                forward.quality_score
+            ),
+            (2, 3, Some(85))
+        );
+        assert_eq!(
+            (
+                reversed.next_hop_peer_id,
+                reversed.path_len,
+                reversed.quality_score
+            ),
+            (2, 3, Some(85))
+        );
+        assert_eq!(
+            forward.path_latency, reversed.path_latency,
+            "equal-cost suffix RTT must not depend on adjacency ordering"
+        );
+        // Canonical sorted graph insertion makes the kept
+        // predecessor (via 4, 10+10 ms suffix) deterministic.
+        assert_eq!(forward.path_latency, 30);
     }
 }

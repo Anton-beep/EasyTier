@@ -185,9 +185,15 @@ impl PeerCenterRpc for PeerCenterInstanceService {
         _: GetGlobalPeerMapRequest,
     ) -> Result<GetGlobalPeerMapResponse, rpc_types::error::Error> {
         let snapshot = self.map_snapshot.read().unwrap();
+        let now = Instant::now();
+        if !snapshot.is_fresh_at(now) {
+            // Never serve a stale or uninitialized snapshot as fresh
+            // content (its zeroed digest would read as a full map).
+            return Err(anyhow::anyhow!("peer-center map snapshot is stale").into());
+        }
         Ok(GetGlobalPeerMapResponse {
             global_peer_map: snapshot.map().clone(),
-            digest: Some(snapshot.effective_digest_at(Instant::now())),
+            digest: Some(snapshot.effective_digest_at(now)),
         })
     }
 
@@ -629,6 +635,55 @@ mod tests {
             assert_eq!(snap.request_digest_at(now), 42);
         }
         assert!(!calc.need_update());
+    }
+
+    #[tokio::test]
+    async fn instance_service_rejects_stale_snapshot_but_serves_fresh() {
+        fn service_with(snapshot: MapSnapshot) -> PeerCenterInstanceService {
+            PeerCenterInstanceService {
+                map_snapshot: Arc::new(RwLock::new(snapshot)),
+            }
+        }
+        async fn serve(
+            service: &PeerCenterInstanceService,
+        ) -> Result<GetGlobalPeerMapResponse, rpc_types::error::Error> {
+            service
+                .get_global_peer_map(
+                    BaseController::default(),
+                    GetGlobalPeerMapRequest { digest: 0 },
+                )
+                .await
+        }
+
+        let now = Instant::now();
+        // Uninitialized snapshot: error instead of an empty map
+        // served as fresh with digest zero.
+        assert!(serve(&service_with(MapSnapshot::new())).await.is_err());
+
+        // Expired snapshot: error instead of the stale map served as
+        // fresh content under digest zero.
+        let past = now - Duration::from_secs(181);
+        let mut stale = MapSnapshot::new();
+        assert!(stale.observe_center(7, past));
+        assert!(stale.apply_response(7, &response(10, 42), past));
+        assert!(serve(&service_with(stale)).await.is_err());
+
+        // Fresh snapshot: served with its stored digest.
+        let mut fresh = MapSnapshot::new();
+        assert!(fresh.observe_center(7, now));
+        assert!(fresh.apply_response(7, &response(10, 42), now));
+        let resp = serve(&service_with(fresh)).await.unwrap();
+        assert_eq!(resp.digest, Some(42));
+        assert!(resp.global_peer_map.contains_key(&99));
+
+        // A fresh full response whose legitimate digest is zero is
+        // still served: freshness, not the digest value, gates.
+        let mut fresh_zero = MapSnapshot::new();
+        assert!(fresh_zero.observe_center(7, now));
+        assert!(fresh_zero.apply_response(7, &response(10, 0), now));
+        let resp = serve(&service_with(fresh_zero)).await.unwrap();
+        assert_eq!(resp.digest, Some(0));
+        assert!(resp.global_peer_map.contains_key(&99));
     }
 
     #[test]

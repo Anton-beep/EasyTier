@@ -799,16 +799,16 @@ async fn quality_delivery_triangle_disabled_control() {
 
     publish_fetch_apply(&mesh, &mesh.server.clone(), &[]).await;
     wait_weighted_next_hop(&mesh, 0, 2, 2, "disabled control triangle").await;
-    assert!(
-        route_quality(&mesh, 0, 2).await.is_none(),
-        "disabled quality routing carries no quality diagnostics"
-    );
 
     clear_transits(&mesh);
     send_delivered(&mut mesh, 0, 2, "disabled-control-payload").await;
     assert!(
         transits_between(&mesh, 1, 0, 2).is_empty(),
         "disabled control must keep the direct path despite injected loss"
+    );
+    assert!(
+        route_quality(&mesh, 0, 2).await.is_none(),
+        "disabled quality routing carries no quality diagnostics"
     );
 
     mesh.stop().await;
