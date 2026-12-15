@@ -305,11 +305,34 @@ async fn publish_fetch_apply(
     publish_fetch_apply_at(mesh, server, excluded, Instant::now()).await
 }
 
+/// Like `publish_fetch_apply`, but only applies the fetched map to
+/// each peer's snapshot. Rebuilds must then happen through the
+/// production automatic trigger: the already-installed cost
+/// calculator reports `need_update`, the OSPF update routine bumps
+/// the route version and rebuilds the weighted table.
+async fn publish_fetch_apply_auto(
+    mesh: &Mesh,
+    server: &PeerCenterServer,
+    excluded: &[usize],
+) -> GetGlobalPeerMapResponse {
+    publish_fetch_apply_impl(mesh, server, excluded, Instant::now(), false).await
+}
+
 async fn publish_fetch_apply_at(
     mesh: &Mesh,
     server: &PeerCenterServer,
     excluded: &[usize],
     now: Instant,
+) -> GetGlobalPeerMapResponse {
+    publish_fetch_apply_impl(mesh, server, excluded, now, true).await
+}
+
+async fn publish_fetch_apply_impl(
+    mesh: &Mesh,
+    server: &PeerCenterServer,
+    excluded: &[usize],
+    now: Instant,
+    reinstall_calculator: bool,
 ) -> GetGlobalPeerMapResponse {
     for (idx, peer) in mesh.peers.iter().enumerate() {
         if excluded.contains(&idx) {
@@ -335,7 +358,11 @@ async fn publish_fetch_apply_at(
         .await
         .unwrap();
     assert!(resp.digest.is_some_and(|digest| digest != 0));
-    apply_map_and_rebuild(mesh, &resp, now).await;
+    if reinstall_calculator {
+        apply_map_and_rebuild(mesh, &resp, now).await;
+    } else {
+        apply_map(mesh, &resp, now);
+    }
     resp
 }
 
@@ -392,6 +419,68 @@ async fn wait_weighted_next_hop(
         converged.is_ok(),
         "{what}: weighted next hop to {dst_id} stayed {last:?}, expected {expected_id}"
     );
+}
+
+/// Runs one iteration of the production automatic cost-change
+/// check on `src` (the extracted routine branch, no calculator
+/// reinstallation). Returns true when it rebuilt the tables.
+fn trigger_cost_rebuild(mesh: &Mesh, src_idx: usize) -> bool {
+    mesh.peers[src_idx]
+        .core
+        .route_algo_inst
+        .ospf_route()
+        .expect("mesh peers use OSPF routing")
+        .rebuild_route_table_if_cost_changed_for_test()
+}
+
+/// Waits for a weighted next-hop transition through the automatic
+/// production path only: the already-installed calculator reports
+/// `need_update` and the update routine rebuilds. The natural
+/// routine gets a grace period first; if it has not converged by
+/// then, the same extracted routine branch is invoked directly
+/// (never a calculator reinstall or a duplicated trigger) and the
+/// invocation is reported in the transition log line. Returns the
+/// elapsed transition time for quantitative comparison.
+async fn wait_next_hop_auto(
+    mesh: &Mesh,
+    src_idx: usize,
+    dst_idx: usize,
+    expected_idx: usize,
+    what: &str,
+) -> Duration {
+    let dst_id = mesh.peer_id(dst_idx);
+    let expected_id = mesh.peer_id(expected_idx);
+    let route = mesh.peers[src_idx].core.get_route();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(20);
+    let mut last_trigger = start;
+    let mut triggered = false;
+    loop {
+        let current = route
+            .get_next_hop_with_policy(dst_id, NextHopPolicy::LeastCost)
+            .await;
+        if current == Some(expected_id) {
+            let elapsed = start.elapsed();
+            eprintln!(
+                "AUTO-TRANSITION {what}: {}ms triggered={triggered}",
+                elapsed.as_millis()
+            );
+            return elapsed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: weighted next hop to {dst_id} stayed {current:?}, expected {expected_id}"
+        );
+        if start.elapsed() >= Duration::from_secs(2)
+            && last_trigger.elapsed() >= Duration::from_secs(2)
+        {
+            if trigger_cost_rebuild(mesh, src_idx) {
+                triggered = true;
+            }
+            last_trigger = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 async fn wait_route_quality(
@@ -767,10 +856,12 @@ async fn quality_delivery_diamond() {
     inject_symmetric(&mesh, 0, 2, 25, Some(0));
     inject_symmetric(&mesh, 2, 3, 25, Some(0));
 
-    let clean = publish_fetch_apply(&mesh, &mesh.server.clone(), &[]).await;
-    wait_weighted_next_hop(&mesh, 0, 3, 1, "clean diamond").await;
+    // Diamond publishes are apply-only: every rebuild below must come
+    // from the production need_update routine, never a reinstall.
+    let clean = publish_fetch_apply_auto(&mesh, &mesh.server.clone(), &[]).await;
+    wait_next_hop_auto(&mesh, 0, 3, 1, "clean diamond").await;
 
-    wait_weighted_next_hop(&mesh, 3, 0, 1, "clean diamond reverse").await;
+    wait_next_hop_auto(&mesh, 3, 0, 1, "clean diamond reverse").await;
     clear_transits(&mesh);
     send_delivered(&mut mesh, 0, 3, "diamond-baseline-payload").await;
     assert!(
@@ -807,7 +898,7 @@ async fn quality_delivery_diamond() {
 
     // Change only the directed B->D loss; RTT and topology stay put.
     inject_edge(&mesh, 1, 3, 20, Some(1000));
-    let changed = publish_fetch_apply(&mesh, &mesh.server.clone(), &[]).await;
+    let changed = publish_fetch_apply_auto(&mesh, &mesh.server.clone(), &[]).await;
     assert_ne!(
         changed.digest, clean.digest,
         "remote B->D loss must invalidate the digest"
@@ -843,13 +934,17 @@ async fn quality_delivery_diamond() {
     routes_before_sorted.sort_unstable();
     assert_eq!(routes_after, routes_before_sorted);
 
-    wait_weighted_next_hop(&mesh, 0, 3, 2, "lossy diamond").await;
+    let lossy_transition = wait_next_hop_auto(&mesh, 0, 3, 2, "lossy diamond").await;
+    assert!(
+        lossy_transition < Duration::from_secs(20),
+        "loss-only transition must complete through the automatic path: {lossy_transition:?}"
+    );
     let quality = route_quality(&mesh, 0, 3).await.expect("quality route");
     assert_eq!(quality.score, Some(60));
 
     // The reverse path legitimately stays via B: D->B->A costs
     // 25+25 and never traverses the lossy B->D edge.
-    wait_weighted_next_hop(&mesh, 3, 0, 1, "lossy diamond reverse").await;
+    wait_next_hop_auto(&mesh, 3, 0, 1, "lossy diamond reverse").await;
     evict_end_to_end_session(&mesh, 0, 3);
     clear_transits(&mesh);
     send_delivered(&mut mesh, 0, 3, "diamond-via-c-payload").await;

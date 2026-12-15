@@ -3114,12 +3114,24 @@ impl PeerRouteServiceImpl {
     }
 
     fn update_route_table(&self) {
-        self.cost_calculator
-            .write()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .begin_update();
+        // A build that consumes a new calculator generation must
+        // advance the route version: next-hop entries only replace
+        // strictly older versions, so a same-version rebuild would
+        // acknowledge the generation (in `end_update`) while keeping
+        // the previous entries, and `need_update` would never fire
+        // for that generation again. Checking `need_update` inside
+        // the same write lock as `begin_update` keeps the version
+        // bump with the frozen generation this build consumes.
+        let consume_new_generation = {
+            let mut calc = self.cost_calculator.write().unwrap();
+            let calc = calc.as_mut().unwrap();
+            let consume = calc.need_update();
+            calc.begin_update();
+            consume
+        };
+        if consume_new_generation {
+            self.synced_route_info.version.inc();
+        }
 
         let calc_locked = self.cost_calculator.read().unwrap();
         let route_snapshot = self.local_route_snapshot();
@@ -3196,6 +3208,23 @@ impl PeerRouteServiceImpl {
             .as_ref()
             .map(|x| x.need_update())
             .unwrap_or(false)
+    }
+
+    /// The update routine's automatic cost-change check: when the
+    /// cost calculator reports a new snapshot generation, advance
+    /// the route version, rebuild both tables and notify public IPv6
+    /// route changes. Returns true when a rebuild happened.
+    fn rebuild_route_table_if_cost_changed(&self) -> bool {
+        if !self.cost_calculator_need_update() {
+            return false;
+        }
+        tracing::debug!("cost_calculator_need_update");
+        self.synced_route_info.version.inc();
+        self.update_route_table();
+        if let Some(public_ipv6_service) = self.public_ipv6_service() {
+            public_ipv6_service.handle_route_change();
+        }
+        true
     }
 
     fn handle_peer_context_event(&self, _event: &PeerContextEvent) {
@@ -4640,6 +4669,14 @@ impl Debug for PeerRoute {
 }
 
 impl PeerRoute {
+    /// Runs one iteration of the update routine's automatic
+    /// cost-change check (the same code path the routine calls every
+    /// loop iteration), for controlled integration tests.
+    #[cfg(test)]
+    pub(crate) fn rebuild_route_table_if_cost_changed_for_test(&self) -> bool {
+        self.service_impl.rebuild_route_table_if_cost_changed()
+    }
+
     pub(crate) async fn withdraw_self_conn_info(&self) -> bool {
         if self.service_impl.stopped.load(Ordering::Acquire) {
             return true;
@@ -4758,14 +4795,7 @@ impl PeerRoute {
                 session_mgr.sync_now("update_my_infos");
             }
 
-            if service_impl.cost_calculator_need_update() {
-                tracing::debug!("cost_calculator_need_update");
-                service_impl.synced_route_info.version.inc();
-                service_impl.update_route_table();
-                if let Some(public_ipv6_service) = service_impl.public_ipv6_service() {
-                    public_ipv6_service.handle_route_change();
-                }
-            }
+            service_impl.rebuild_route_table_if_cost_changed();
 
             let peer_event = async {
                 match peer_event_receiver.as_mut() {
@@ -6891,6 +6921,9 @@ mod tests {
         snapshot: Option<MapSnapshot>,
         status: QualitySnapshotStatus,
         latency: BTreeMap<(PeerId, PeerId), i32>,
+        generation: u64,
+        acknowledged_generation: u64,
+        frozen_generation: u64,
     }
 
     impl StubQualityCalculator {
@@ -6909,6 +6942,9 @@ mod tests {
                 snapshot,
                 status,
                 latency,
+                generation: 1,
+                acknowledged_generation: 1,
+                frozen_generation: 1,
             }
         }
         fn fresh(rows: &[(PeerId, PeerInfoForGlobalMap)]) -> Self {
@@ -6921,6 +6957,15 @@ mod tests {
     }
 
     impl RouteCostCalculatorInterface for StubQualityCalculator {
+        fn begin_update(&mut self) {
+            self.frozen_generation = self.generation;
+        }
+        fn end_update(&mut self) {
+            self.acknowledged_generation = self.frozen_generation;
+        }
+        fn need_update(&self) -> bool {
+            self.generation != self.acknowledged_generation
+        }
         fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
             self.latency
                 .get(&(src, dst))
@@ -7062,6 +7107,73 @@ mod tests {
             ),
             (3, 1, 10, Some(215))
         );
+    }
+
+    /// Regression: a rebuild triggered by a non-routine path (no route
+    /// version increment of its own) must still replace next-hop
+    /// entries when it consumes a new calculator generation.
+    /// Previously the generation was acknowledged while same-version
+    /// entries kept the stale next hop, and `need_update` never fired
+    /// for that generation again.
+    #[test]
+    fn quality_same_version_rebuild_consumes_generation_once() {
+        let mut flags = crate::proto::common::Flags::defaults();
+        flags.quality_first = true;
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(flags));
+        let service = PeerRouteServiceImpl::new(1, context);
+        for peer_id in 1..=3 {
+            install_peer_info(&service, peer_id, Vec::new(), false);
+        }
+        install_conn_row(&service, 1, [2, 3]);
+        install_conn_row(&service, 2, [1, 3]);
+        install_conn_row(&service, 3, [1, 2]);
+
+        let install_calculator = |service: &PeerRouteServiceImpl,
+                                  rows: &[(PeerId, PeerInfoForGlobalMap)],
+                                  generation: u64,
+                                  acknowledged: u64| {
+            let mut calc = StubQualityCalculator::fresh(rows);
+            calc.generation = generation;
+            calc.acknowledged_generation = acknowledged;
+            calc.frozen_generation = generation;
+            *service.cost_calculator.write().unwrap() = Some(Box::new(calc));
+        };
+
+        // Clean map: direct edge wins; the generation is consumed.
+        install_calculator(&service, &triangle_rows(0), 1, 1);
+        service.update_route_table();
+        assert_eq!(
+            service
+                .route_table_with_cost
+                .get_next_hop(3)
+                .unwrap()
+                .next_hop_peer_id,
+            3
+        );
+        assert!(!service.cost_calculator_need_update());
+
+        // Lossy map at generation 2 (acknowledged still 1), rebuilt
+        // through the plain update path with no version increment:
+        // entries must be replaced and the generation consumed once.
+        install_calculator(&service, &triangle_rows(1000), 2, 1);
+        assert!(service.cost_calculator_need_update());
+        service.update_route_table();
+        let hop = service.route_table_with_cost.get_next_hop(3).unwrap();
+        assert_eq!(
+            (hop.next_hop_peer_id, hop.quality_score),
+            (2, Some(50)),
+            "same-version rebuild must replace the stale direct entry"
+        );
+        assert!(!service.cost_calculator_need_update());
+        assert!(!service.rebuild_route_table_if_cost_changed());
+
+        // Recovery at generation 3 through the extracted routine
+        // branch returns traffic to the direct edge.
+        install_calculator(&service, &triangle_rows(0), 3, 2);
+        assert!(service.rebuild_route_table_if_cost_changed());
+        let hop = service.route_table_with_cost.get_next_hop(3).unwrap();
+        assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(15)));
+        assert!(!service.cost_calculator_need_update());
     }
 
     #[test]

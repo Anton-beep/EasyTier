@@ -516,6 +516,54 @@ mod tests {
         }
     }
 
+    /// Quantitative cadence comparison over 100 paused one-second
+    /// ticks: quality fast-ping caps the interval at 1 s (100 sends),
+    /// while legacy adaptive backoff sends at most every backend
+    /// step (1, 3, 7, then 8-32 s spacing; at most 14 sends even if
+    /// the random backoff skip fires on every eligible send).
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test(start_paused = true)]
+    async fn quality_fast_ping_cadence_vs_legacy_backoff_counts() {
+        let new_controller = || {
+            PingIntervalController::new(
+                Arc::new(Throughput::new()),
+                Arc::new(AtomicU32::new(0)),
+                Duration::from_secs(32),
+            )
+        };
+
+        let mut legacy = new_controller();
+        let mut legacy_sends = 0u32;
+        for _ in 0..100 {
+            legacy.tick().await;
+            if legacy.should_send_ping() {
+                legacy_sends += 1;
+            }
+        }
+
+        // Mirrors the pingpong loop: while `fast_ping` is set, the
+        // controller interval is capped at one second each tick.
+        let mut fast = new_controller();
+        let mut fast_sends = 0u32;
+        for _ in 0..100 {
+            fast.tick().await;
+            fast.max_interval = Duration::from_secs(1);
+            if fast.should_send_ping() {
+                fast_sends += 1;
+            }
+        }
+
+        assert_eq!(fast_sends, 100, "fast ping sends every tick");
+        assert!(
+            (1..=14).contains(&legacy_sends),
+            "legacy adaptive sends within deterministic bounds: {legacy_sends}"
+        );
+        assert!(
+            fast_sends >= 5 * legacy_sends,
+            "fast cadence {fast_sends} vs legacy {legacy_sends} per 100 ticks"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn ingress_traffic_does_not_mask_failed_round_trips() {
         let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
