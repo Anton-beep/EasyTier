@@ -58,7 +58,11 @@ impl<K: PartialOrd, T> Ord for MinScored<K, T> {
     }
 }
 
-pub type DijkstraResult<K, NodeId> = (HashMap<NodeId, K>, HashMap<NodeId, (NodeId, usize)>);
+pub type DijkstraResult<K, NodeId> = (
+    HashMap<NodeId, K>,
+    HashMap<NodeId, (NodeId, usize)>,
+    HashMap<NodeId, Option<NodeId>>,
+);
 
 pub fn dijkstra_with_first_hop<G, F, K>(
     graph: G,
@@ -74,11 +78,13 @@ where
     let mut visited = graph.visit_map();
     let mut scores = HashMap::new();
     let mut first_hop = HashMap::new();
+    let mut predecessors = HashMap::new();
     let mut visit_next = BinaryHeap::new();
     let zero_score = K::default();
     scores.insert(start, zero_score);
     visit_next.push(MinScored(zero_score, start));
     first_hop.insert(start, (start, 0));
+    predecessors.insert(start, None);
 
     while let Some(MinScored(node_score, node)) = visit_next.pop() {
         if visited.is_visited(&node) {
@@ -94,6 +100,7 @@ where
                 Occupied(mut ent) => {
                     if next_score < *ent.get() {
                         *ent.get_mut() = next_score;
+                        predecessors.insert(next, Some(node));
                         visit_next.push(MinScored(next_score, next));
                         // 继承前驱的 first_hop，或自己就是第一跳
                         let hop = if node == start {
@@ -106,6 +113,7 @@ where
                 }
                 Vacant(ent) => {
                     ent.insert(next_score);
+                    predecessors.insert(next, Some(node));
                     visit_next.push(MinScored(next_score, next));
                     let hop = if node == start {
                         (next, 0)
@@ -119,7 +127,7 @@ where
         visited.visit(node);
     }
 
-    (scores, first_hop)
+    (scores, first_hop, predecessors)
 }
 
 #[cfg(test)]
@@ -139,11 +147,15 @@ mod tests {
         graph.extend_with_edges([(b, c, 1)]);
         graph.extend_with_edges([(c, d, 2)]);
 
-        let (scores, first_hop) = dijkstra_with_first_hop(&graph, a, |edge| *edge.weight());
+        let (scores, first_hop, predecessors) =
+            dijkstra_with_first_hop(&graph, a, |edge| *edge.weight());
 
         assert_eq!(scores[&b], 1);
         assert_eq!(scores[&c], 2);
         assert_eq!(scores[&d], 4);
+        assert_eq!(predecessors[&a], None);
+        assert_eq!(predecessors[&b], Some(a));
+        assert_eq!(predecessors[&d], Some(c));
 
         assert_eq!(first_hop[&b], (b, 1));
         assert_eq!(first_hop[&c], (b, 2));
@@ -161,12 +173,14 @@ mod tests {
 
         graph.extend_with_edges([(a, b, 1), (a, c, 2), (b, d, 1), (c, d, 3), (d, e, 1)]);
 
-        let (scores, first_hop) = dijkstra_with_first_hop(&graph, a, |edge| *edge.weight());
+        let (scores, first_hop, predecessors) =
+            dijkstra_with_first_hop(&graph, a, |edge| *edge.weight());
 
         assert_eq!(scores[&b], 1);
         assert_eq!(scores[&c], 2);
         assert_eq!(scores[&d], 2);
         assert_eq!(scores[&e], 3);
+        assert_eq!(predecessors[&e], Some(d));
 
         assert_eq!(first_hop[&b], (b, 1));
         assert_eq!(first_hop[&c], (c, 1));

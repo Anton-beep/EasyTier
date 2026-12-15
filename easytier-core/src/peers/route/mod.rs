@@ -3,6 +3,7 @@
 
 pub(crate) mod graph_algo;
 pub(crate) mod peer_ospf_route;
+pub(crate) mod quality;
 mod route_peer_wire;
 
 use cidr::Ipv6Inet;
@@ -17,7 +18,10 @@ use std::{
 
 use crate::{
     config::PeerId,
-    peers::context::NetworkIdentity,
+    peers::{
+        context::NetworkIdentity, peer_center::quality_updates::MapSnapshot,
+        route::quality::QualitySnapshotStatus,
+    },
     proto::{
         core_peer::peer::{ListPublicIpv6InfoResponse, Route as CoreRoute},
         peer_rpc::{
@@ -69,6 +73,18 @@ pub trait RouteCostCalculatorInterface: Send + Sync {
 
     fn need_update(&self) -> bool {
         false
+    }
+
+    /// Frozen quality map captured by the last `begin_update`, when it
+    /// was fresh at capture. Default-disabled calculators have none.
+    fn quality_snapshot(&self) -> Option<&MapSnapshot> {
+        None
+    }
+
+    /// Freshness of the frozen snapshot without re-reading the clock,
+    /// so stale can be told apart from never received.
+    fn quality_snapshot_status(&self) -> QualitySnapshotStatus {
+        QualitySnapshotStatus::Missing
     }
 
     fn dump(&self) -> String {

@@ -6,7 +6,9 @@
 // it's used to reduce the cost to exchange infos between peers.
 
 pub mod instance;
-pub mod quality_updates;
+// Peer-domain only: `MapSnapshot` is exposed through the route cost
+// trait within the crate, not as public API.
+pub(crate) mod quality_updates;
 mod server;
 
 #[derive(thiserror::Error, Debug, serde::Deserialize, serde::Serialize)]

@@ -14,7 +14,9 @@ use crate::{
     config::PeerId,
     peers::{
         peer_rpc::PeerRpcManager,
-        route::{RouteCostCalculator, RouteCostCalculatorInterface},
+        route::{
+            RouteCostCalculator, RouteCostCalculatorInterface, quality::QualitySnapshotStatus,
+        },
     },
     proto::{
         core_peer::peer::Route as CoreRoute,
@@ -29,7 +31,7 @@ use crate::{
 
 use super::{
     Error,
-    quality_updates::{MapSnapshot, ReportState},
+    quality_updates::{MAP_FETCH_INTERVAL, MapSnapshot, ReportState},
     server::PeerCenterServer,
 };
 
@@ -289,7 +291,7 @@ impl PeerCenterInstance {
                             "rejected unchanged global map response from non-current center"
                         );
                     }
-                    return Ok(15000);
+                    return Ok(MAP_FETCH_INTERVAL.as_millis() as u32);
                 }
 
                 tracing::info!(
@@ -310,7 +312,7 @@ impl PeerCenterInstance {
                     );
                 }
 
-                Ok(15000)
+                Ok(MAP_FETCH_INTERVAL.as_millis() as u32)
             })
             .await;
     }
@@ -446,6 +448,21 @@ impl RouteCostCalculatorInterface for PeerCenterCostCalculator {
         // stale transition is visible even if every fetch is failing.
         let snapshot = self.snapshot.read().unwrap();
         snapshot.generation_at(Instant::now()) != self.acknowledged_generation
+    }
+
+    fn quality_snapshot(&self) -> Option<&MapSnapshot> {
+        self.frozen_fresh.then_some(&self.frozen)
+    }
+
+    fn quality_snapshot_status(&self) -> QualitySnapshotStatus {
+        if self.frozen_fresh {
+            QualitySnapshotStatus::Fresh
+        } else if self.frozen.last_success().is_some() {
+            // A snapshot was received but was stale at capture time.
+            QualitySnapshotStatus::Stale
+        } else {
+            QualitySnapshotStatus::Missing
+        }
     }
 
     fn dump(&self) -> String {
@@ -592,5 +609,50 @@ mod tests {
             assert_eq!(snap.request_digest_at(now), 42);
         }
         assert!(!calc.need_update());
+    }
+
+    #[test]
+    fn quality_calculator_snapshot_status_distinguishes_stale_and_missing() {
+        use crate::peers::route::quality::QualitySnapshotStatus;
+        // Never captured a received map: missing, not stale.
+        let empty = Arc::new(RwLock::new(MapSnapshot::new()));
+        let mut calc = PeerCenterCostCalculator::new(empty);
+        assert_eq!(
+            RouteCostCalculatorInterface::quality_snapshot_status(&calc),
+            QualitySnapshotStatus::Missing
+        );
+        assert!(RouteCostCalculatorInterface::quality_snapshot(&calc).is_none());
+        calc.begin_update();
+        assert_eq!(
+            RouteCostCalculatorInterface::quality_snapshot_status(&calc),
+            QualitySnapshotStatus::Missing
+        );
+
+        // Fresh capture exposes the snapshot through the trait.
+        let now = Instant::now();
+        let shared = calculator_with(&response(10, 42), now);
+        let mut calc = PeerCenterCostCalculator::new(shared);
+        calc.begin_update();
+        assert_eq!(
+            RouteCostCalculatorInterface::quality_snapshot_status(&calc),
+            QualitySnapshotStatus::Fresh
+        );
+        assert_eq!(
+            RouteCostCalculatorInterface::quality_snapshot(&calc)
+                .unwrap()
+                .digest(),
+            42
+        );
+
+        // A received-but-expired snapshot is stale, distinct from missing.
+        let past = Instant::now() - Duration::from_secs(181);
+        let shared = calculator_with(&response(10, 42), past);
+        let mut calc = PeerCenterCostCalculator::new(shared);
+        calc.begin_update();
+        assert_eq!(
+            RouteCostCalculatorInterface::quality_snapshot_status(&calc),
+            QualitySnapshotStatus::Stale
+        );
+        assert!(RouteCostCalculatorInterface::quality_snapshot(&calc).is_none());
     }
 }
