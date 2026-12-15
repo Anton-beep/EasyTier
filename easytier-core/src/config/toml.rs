@@ -590,6 +590,7 @@ impl TomlConfig {
     }
 
     fn new_from_config(mut config: Config) -> Result<Self, anyhow::Error> {
+        config.flags.validate_quality()?;
         config.secure_mode = config
             .secure_mode
             .take()
@@ -1635,6 +1636,123 @@ tcp_stun_servers = []
         .unwrap();
 
         assert_eq!(config.get_tcp_stun_servers(), Some(Vec::new()));
+    }
+
+    #[cfg(feature = "config-write")]
+    #[test]
+    fn quality_flags_round_trip_toml() {
+        // Absent flags resolve from generated defaults, not protobuf zeros.
+        let absent = TomlConfigLoader::new_from_str("[flags]\n").unwrap();
+        let f = absent.get_flags();
+        assert_eq!(
+            (
+                f.quality_first,
+                f.quality_loss_weight,
+                f.quality_hop_penalty
+            ),
+            (false, 2, 5)
+        );
+        assert_eq!(absent.get_flags_patch().quality_first, None);
+        assert_eq!(absent.get_flags_patch().quality_loss_weight, None);
+        assert_eq!(absent.get_flags_patch().quality_hop_penalty, None);
+
+        // Explicit values, including boundary weight and zero hop, survive dump/reload.
+        let explicit = TomlConfigLoader::new_from_str(
+            "[flags]\nquality_first = true\nquality_loss_weight = 100\nquality_hop_penalty = 0\n",
+        )
+        .unwrap();
+        assert_eq!(explicit.get_flags_patch().quality_first, Some(true));
+        assert_eq!(explicit.get_flags_patch().quality_loss_weight, Some(100));
+        assert_eq!(explicit.get_flags_patch().quality_hop_penalty, Some(0));
+        let restored = TomlConfigLoader::new_from_str(&explicit.dump()).unwrap();
+        assert_eq!(restored.get_flags_patch().quality_first, Some(true));
+        assert_eq!(restored.get_flags_patch().quality_loss_weight, Some(100));
+        assert_eq!(restored.get_flags_patch().quality_hop_penalty, Some(0));
+        let f = restored.get_flags();
+        assert_eq!(
+            (
+                f.quality_first,
+                f.quality_loss_weight,
+                f.quality_hop_penalty
+            ),
+            (true, 100, 0)
+        );
+
+        // Explicit Some(false) toggle survives patch/export/reload.
+        let disabled = TomlConfigLoader::default();
+        disabled.patch_flags(FlagsPatch {
+            quality_first: Some(false),
+            quality_loss_weight: Some(1),
+            quality_hop_penalty: Some(1000),
+            ..Default::default()
+        });
+        let restored = TomlConfigLoader::new_from_str(&disabled.dump()).unwrap();
+        assert_eq!(restored.get_flags_patch().quality_first, Some(false));
+        assert_eq!(restored.get_flags_patch().quality_loss_weight, Some(1));
+        assert_eq!(restored.get_flags_patch().quality_hop_penalty, Some(1000));
+        assert!(!restored.get_flags().quality_first);
+    }
+
+    #[test]
+    fn quality_flags_toml_validation() {
+        for (toml, flag) in [
+            ("quality_loss_weight = 0", "quality_loss_weight"),
+            ("quality_loss_weight = 101", "quality_loss_weight"),
+            ("quality_hop_penalty = 1001", "quality_hop_penalty"),
+            ("quality_loss_weight = -1", "quality_loss_weight"),
+            ("quality_hop_penalty = -1", "quality_hop_penalty"),
+            ("quality_loss_weight = 4294967296", "quality_loss_weight"),
+            ("quality_hop_penalty = 4294967296", "quality_hop_penalty"),
+        ] {
+            let error = TomlConfigLoader::new_from_str(&format!("[flags]\n{toml}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(flag), "{toml}: {error}");
+        }
+        // Valid boundaries.
+        for toml in [
+            "quality_loss_weight = 1\nquality_hop_penalty = 0",
+            "quality_loss_weight = 100\nquality_hop_penalty = 1000",
+        ] {
+            assert!(
+                TomlConfigLoader::new_from_str(&format!("[flags]\n{toml}")).is_ok(),
+                "rejected {toml}"
+            );
+        }
+        // Direct patch validation names the flag.
+        for (patch, flag) in [
+            (
+                FlagsPatch {
+                    quality_loss_weight: Some(0),
+                    ..Default::default()
+                },
+                "quality_loss_weight",
+            ),
+            (
+                FlagsPatch {
+                    quality_loss_weight: Some(101),
+                    ..Default::default()
+                },
+                "quality_loss_weight",
+            ),
+            (
+                FlagsPatch {
+                    quality_hop_penalty: Some(1001),
+                    ..Default::default()
+                },
+                "quality_hop_penalty",
+            ),
+        ] {
+            let error = patch.validate_quality().unwrap_err().to_string();
+            assert!(error.contains(flag), "{error}");
+        }
+        FlagsPatch {
+            quality_loss_weight: Some(1),
+            quality_hop_penalty: Some(1000),
+            ..Default::default()
+        }
+        .validate_quality()
+        .unwrap();
     }
 
     #[cfg(feature = "config-write")]

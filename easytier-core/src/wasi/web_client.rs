@@ -108,6 +108,9 @@ fn hosted_network_config(config: &NetworkConfig) -> NetworkConfig {
             .cloned()
             .collect(),
         latency_first: config.latency_first,
+        quality_first: config.quality_first,
+        quality_loss_weight: config.quality_loss_weight,
+        quality_hop_penalty: config.quality_hop_penalty,
         disable_ipv6: config.disable_ipv6,
         disable_p2p: config.disable_p2p,
         no_tun: config.no_tun,
@@ -484,6 +487,29 @@ mod tests {
         assert_eq!(hosted.data_compress_algo, None);
         assert_eq!(hosted.credential_file, None);
         assert_eq!(original.listener_urls.len(), 2);
+    }
+
+    #[test]
+    fn quality_flags_wasi_hosted_config_preserves_profile() {
+        let original = NetworkConfig {
+            quality_first: Some(true),
+            quality_loss_weight: Some(100),
+            quality_hop_penalty: Some(0),
+            ..Default::default()
+        };
+        let hosted = hosted_network_config(&original);
+        assert_eq!(hosted.quality_first, Some(true));
+        assert_eq!(hosted.quality_loss_weight, Some(100));
+        assert_eq!(hosted.quality_hop_penalty, Some(0));
+
+        let original = NetworkConfig {
+            quality_first: Some(false),
+            ..Default::default()
+        };
+        let hosted = hosted_network_config(&original);
+        assert_eq!(hosted.quality_first, Some(false));
+        assert_eq!(hosted.quality_loss_weight, None);
+        assert_eq!(hosted.quality_hop_penalty, None);
     }
 
     #[test]

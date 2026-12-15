@@ -1110,12 +1110,19 @@ fn flags_from(matches: &ArgMatches) -> Result<FlagsPatch, clap::Error> {
             Some((name.to_owned(), value))
         })
         .collect::<serde_json::Map<_, _>>();
-    serde_json::from_value(Value::Object(given)).map_err(|error| {
+    let patch: FlagsPatch = serde_json::from_value(Value::Object(given)).map_err(|error| {
         clap::Error::raw(
             clap::error::ErrorKind::ValueValidation,
             format!("{error:#}"),
         )
-    })
+    })?;
+    patch.validate_quality().map_err(|error| {
+        clap::Error::raw(
+            clap::error::ErrorKind::ValueValidation,
+            format!("{error:#}"),
+        )
+    })?;
+    Ok(patch)
 }
 
 fn cli_command() -> clap::Command {
@@ -1839,6 +1846,95 @@ enabled = true
         assert_eq!(identity.network_secret, None);
         assert_eq!(identity.network_secret_digest, None);
         assert_eq!(cfg.get_hostname(), "override-host");
+    }
+
+    #[test]
+    fn quality_flags_round_trip_cli() {
+        let patch = parse_flags(&["easytier"]).unwrap();
+        assert_eq!(patch.quality_first, None);
+        assert_eq!(patch.quality_loss_weight, None);
+        assert_eq!(patch.quality_hop_penalty, None);
+        let f = Flags::resolve(patch);
+        assert_eq!(
+            (
+                f.quality_first,
+                f.quality_loss_weight,
+                f.quality_hop_penalty
+            ),
+            (false, 2, 5)
+        );
+
+        let patch = parse_flags(&[
+            "easytier",
+            "--quality-first",
+            "--quality-loss-weight",
+            "100",
+            "--quality-hop-penalty",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(patch.quality_first, Some(true));
+        assert_eq!(patch.quality_loss_weight, Some(100));
+        assert_eq!(patch.quality_hop_penalty, Some(0));
+
+        let patch = parse_flags(&[
+            "easytier",
+            "--quality-first=false",
+            "--quality-loss-weight",
+            "1",
+            "--quality-hop-penalty",
+            "1000",
+        ])
+        .unwrap();
+        assert_eq!(patch.quality_first, Some(false));
+        assert_eq!(patch.quality_loss_weight, Some(1));
+        assert_eq!(patch.quality_hop_penalty, Some(1000));
+        let f = Flags::resolve(patch);
+        assert_eq!(
+            (
+                f.quality_first,
+                f.quality_loss_weight,
+                f.quality_hop_penalty
+            ),
+            (false, 1, 1000)
+        );
+    }
+
+    #[test]
+    fn quality_flags_cli_validation() {
+        for (argv, flag) in [
+            (
+                vec!["easytier", "--quality-loss-weight", "0"],
+                "quality_loss_weight",
+            ),
+            (
+                vec!["easytier", "--quality-loss-weight", "101"],
+                "quality_loss_weight",
+            ),
+            (
+                vec!["easytier", "--quality-hop-penalty", "1001"],
+                "quality_hop_penalty",
+            ),
+            (
+                vec!["easytier", "--quality-loss-weight=-1"],
+                "quality-loss-weight",
+            ),
+            (
+                vec!["easytier", "--quality-hop-penalty=-1"],
+                "quality-hop-penalty",
+            ),
+            (
+                vec!["easytier", "--quality-loss-weight", "4294967296"],
+                "quality-loss-weight",
+            ),
+            (
+                vec!["easytier", "--quality-hop-penalty", "4294967296"],
+                "quality-hop-penalty",
+            ),
+        ] {
+            let error = parse_flags(&argv).unwrap_err().to_string();
+            assert!(error.contains(flag), "{argv:?}: {error}");
+        }
     }
 
     #[test]

@@ -110,6 +110,9 @@ message NetworkConfig {
   optional string dhcp_ipv4_cidr = 74;
   optional bool dhcpv6 = 75;
   optional string dhcp_ipv6_cidr = 76;
+  optional bool quality_first = 77;
+  optional uint32 quality_loss_weight = 78;
+  optional uint32 quality_hop_penalty = 79;
 }
 
 message ManagedCredentialConfig {

@@ -89,6 +89,10 @@ message Flags {
   // Prefer direct credential peers that already relay to a destination over
   // advertising another direct edge to the same destination.
   bool prefer_peer_relay = 44 [(easytier.flag) = { default: "false" }];
+
+  bool quality_first = 45 [(easytier.flag) = { default: "false" }];
+  uint32 quality_loss_weight = 46 [(easytier.flag) = { default: "2" }];
+  uint32 quality_hop_penalty = 47 [(easytier.flag) = { default: "5" }];
 }
 
 

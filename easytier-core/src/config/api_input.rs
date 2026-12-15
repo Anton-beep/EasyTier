@@ -60,6 +60,9 @@ pub type NetworkConfig = easytier_proto::api::manage::NetworkConfig;
 
 pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.latency_first = flags.latency_first;
+    result.quality_first = flags.quality_first;
+    result.quality_loss_weight = flags.quality_loss_weight;
+    result.quality_hop_penalty = flags.quality_hop_penalty;
     result.dev_name = flags.dev_name;
     result.use_smoltcp = flags.use_smoltcp;
     result.disable_ipv6 = flags.enable_ipv6.map(|enabled| !enabled);
@@ -182,6 +185,13 @@ pub(crate) fn merge_network_config_toml(
         }
     }
 
+    // API booleans are form-managed by default, so a legacy form that omits
+    // the quality toggle would drop it below. Preserve an omitted profile
+    // explicitly; an explicit form value still wins.
+    let preserved_quality_first = merged_flags.get("quality_first").cloned();
+    let preserved_quality_loss_weight = merged_flags.get("quality_loss_weight").cloned();
+    let preserved_quality_hop_penalty = merged_flags.get("quality_hop_penalty").cloned();
+
     // The keys a config form owns are the flags it offers a control for, which
     // the schema declares with `(easytier.flag)`.
     for key in Flags::form() {
@@ -190,6 +200,21 @@ pub(crate) fn merge_network_config_toml(
         } else {
             merged_flags.remove(*key);
         }
+    }
+    if config.quality_first.is_none()
+        && let Some(value) = preserved_quality_first
+    {
+        merged_flags.insert("quality_first".to_owned(), value);
+    }
+    if config.quality_loss_weight.is_none()
+        && let Some(value) = preserved_quality_loss_weight
+    {
+        merged_flags.insert("quality_loss_weight".to_owned(), value);
+    }
+    if config.quality_hop_penalty.is_none()
+        && let Some(value) = preserved_quality_hop_penalty
+    {
+        merged_flags.insert("quality_hop_penalty".to_owned(), value);
     }
     if !merged_flags.is_empty() {
         generated.insert("flags".to_owned(), toml::Value::Table(merged_flags));
@@ -500,7 +525,7 @@ impl NetworkConfigExt for NetworkConfig {
             cfg.set_acl(Some(acl.clone()));
         }
 
-        cfg.patch_flags(FlagsPatch {
+        let flags_patch = FlagsPatch {
             dev_name: self.dev_name.clone(),
             enable_ipv6: self.disable_ipv6.map(|disabled| !disabled),
             socket_mark: self.socket_mark,
@@ -522,6 +547,9 @@ impl NetworkConfigExt for NetworkConfig {
             encryption_algorithm: self.encryption_algorithm.clone(),
             data_compress_algo: self.data_compress_algo.map(|algorithm| algorithm.max(1)),
             latency_first: self.latency_first,
+            quality_first: self.quality_first,
+            quality_loss_weight: self.quality_loss_weight,
+            quality_hop_penalty: self.quality_hop_penalty,
             use_smoltcp: self.use_smoltcp,
             enable_kcp_proxy: self.enable_kcp_proxy,
             disable_kcp_input: self.disable_kcp_input,
@@ -546,7 +574,9 @@ impl NetworkConfigExt for NetworkConfig {
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
-        });
+        };
+        flags_patch.validate_quality()?;
+        cfg.patch_flags(flags_patch);
         Ok(cfg)
     }
 
@@ -997,6 +1027,126 @@ mod tests {
         let output = NetworkConfig::new_from_config(&config).unwrap();
         assert_eq!(output.managed_credentials[0].credential_id, "managed-a");
         assert_eq!(output.managed_credentials[0].reusable, Some(true));
+    }
+
+    #[test]
+    fn quality_flags_round_trip_network_config() {
+        // Absent: resolved defaults, patch stays unset.
+        let absent = standalone_config().gen_config().unwrap();
+        let f = absent.get_flags();
+        assert_eq!(
+            (
+                f.quality_first,
+                f.quality_loss_weight,
+                f.quality_hop_penalty
+            ),
+            (false, 2, 5)
+        );
+        let output = NetworkConfig::new_from_config(&absent).unwrap();
+        assert_eq!(output.quality_first, None);
+        assert_eq!(output.quality_loss_weight, None);
+        assert_eq!(output.quality_hop_penalty, None);
+
+        // Explicit (true, 100, 0) survives gen_config, TOML reload and readback.
+        let input = NetworkConfig {
+            quality_first: Some(true),
+            quality_loss_weight: Some(100),
+            quality_hop_penalty: Some(0),
+            ..standalone_config()
+        };
+        let config = input.gen_config().unwrap();
+        assert_eq!(config.get_flags_patch().quality_first, Some(true));
+        assert_eq!(config.get_flags_patch().quality_loss_weight, Some(100));
+        assert_eq!(config.get_flags_patch().quality_hop_penalty, Some(0));
+        let reloaded = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        assert_eq!(reloaded.get_flags_patch().quality_first, Some(true));
+        assert_eq!(reloaded.get_flags_patch().quality_loss_weight, Some(100));
+        assert_eq!(reloaded.get_flags_patch().quality_hop_penalty, Some(0));
+        let output = NetworkConfig::new_from_config(&reloaded).unwrap();
+        assert_eq!(output.quality_first, Some(true));
+        assert_eq!(output.quality_loss_weight, Some(100));
+        assert_eq!(output.quality_hop_penalty, Some(0));
+
+        // Explicit Some(false) survives.
+        let input = NetworkConfig {
+            quality_first: Some(false),
+            quality_loss_weight: Some(1),
+            quality_hop_penalty: Some(1000),
+            ..standalone_config()
+        };
+        let config = input.gen_config().unwrap();
+        let reloaded = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+        let output = NetworkConfig::new_from_config(&reloaded).unwrap();
+        assert_eq!(output.quality_first, Some(false));
+        assert_eq!(output.quality_loss_weight, Some(1));
+        assert_eq!(output.quality_hop_penalty, Some(1000));
+    }
+
+    #[test]
+    fn quality_flags_network_config_validation() {
+        for (patch, flag) in [(0u32, "quality_loss_weight"), (101, "quality_loss_weight")] {
+            let error = NetworkConfig {
+                quality_loss_weight: Some(patch),
+                ..standalone_config()
+            }
+            .gen_config()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(flag), "{patch}: {error}");
+        }
+        let error = NetworkConfig {
+            quality_hop_penalty: Some(1001),
+            ..standalone_config()
+        }
+        .gen_config()
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("quality_hop_penalty"), "{error}");
+        // Valid boundaries.
+        for (weight, hop) in [(1u32, 0u32), (100, 1000), (2, 5)] {
+            NetworkConfig {
+                quality_loss_weight: Some(weight),
+                quality_hop_penalty: Some(hop),
+                ..standalone_config()
+            }
+            .gen_config()
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
+    fn quality_flags_browser_merge_preserves_profile_when_form_omits_it() {
+        let original = r#"
+[flags]
+quality_first = true
+quality_loss_weight = 7
+quality_hop_penalty = 9
+"#;
+        // Legacy form omits every quality field.
+        let merged = merge_network_config_toml(original, &standalone_config()).unwrap();
+        let parsed = TomlConfigLoader::new_from_str(&merged).unwrap();
+        let f = parsed.get_flags();
+        assert_eq!(
+            (
+                f.quality_first,
+                f.quality_loss_weight,
+                f.quality_hop_penalty
+            ),
+            (true, 7, 9)
+        );
+        assert_eq!(parsed.get_flags_patch().quality_first, Some(true));
+        assert_eq!(parsed.get_flags_patch().quality_loss_weight, Some(7));
+        assert_eq!(parsed.get_flags_patch().quality_hop_penalty, Some(9));
+
+        // Explicit form toggle wins, omitted weights are still preserved.
+        let mut form = standalone_config();
+        form.quality_first = Some(false);
+        let merged = merge_network_config_toml(original, &form).unwrap();
+        let parsed = TomlConfigLoader::new_from_str(&merged).unwrap();
+        assert_eq!(parsed.get_flags_patch().quality_first, Some(false));
+        assert_eq!(parsed.get_flags_patch().quality_loss_weight, Some(7));
+        assert_eq!(parsed.get_flags_patch().quality_hop_penalty, Some(9));
     }
 
     #[test]

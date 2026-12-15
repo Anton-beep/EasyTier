@@ -182,6 +182,7 @@ impl CoreInstanceConfig {
         config: &TomlConfig,
         host: &CoreInstanceHostConfig,
     ) -> anyhow::Result<Self> {
+        config.get_flags_patch().validate_quality()?;
         let flags = host.runtime_flags(config.get_flags());
         let instance_id = config.get_id();
         let identity: crate::config::NetworkIdentity = config.get_network_identity().into();
@@ -441,6 +442,60 @@ mod tests {
                 assert_eq!(config.get_ipv4().unwrap(), "10.20.0.7/24".parse().unwrap());
                 assert_eq!(config.get_ipv6().unwrap(), "fd12::7/64".parse().unwrap());
             }
+        }
+    }
+
+    #[test]
+    fn quality_flags_programmatic_override_is_revalidated() {
+        // Valid profile reaches the resolved runtime snapshot.
+        let config = TomlConfig::default();
+        config.patch_flags(easytier_proto::common::FlagsPatch {
+            quality_first: Some(true),
+            quality_loss_weight: Some(3),
+            quality_hop_penalty: Some(4),
+            ..Default::default()
+        });
+        let normalized = CoreInstanceConfig::from_toml(&config).unwrap();
+        let f = &normalized.peer.snapshot.flags;
+        assert_eq!(
+            (
+                f.quality_first,
+                f.quality_loss_weight,
+                f.quality_hop_penalty
+            ),
+            (true, 3, 4)
+        );
+
+        // Invalid programmatic overrides are rejected at normalization.
+        for (patch, flag) in [
+            (
+                easytier_proto::common::FlagsPatch {
+                    quality_loss_weight: Some(0),
+                    ..Default::default()
+                },
+                "quality_loss_weight",
+            ),
+            (
+                easytier_proto::common::FlagsPatch {
+                    quality_loss_weight: Some(101),
+                    ..Default::default()
+                },
+                "quality_loss_weight",
+            ),
+            (
+                easytier_proto::common::FlagsPatch {
+                    quality_hop_penalty: Some(1001),
+                    ..Default::default()
+                },
+                "quality_hop_penalty",
+            ),
+        ] {
+            let config = TomlConfig::default();
+            config.patch_flags(patch);
+            let error = CoreInstanceConfig::from_toml(&config)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(flag), "{error}");
         }
     }
 

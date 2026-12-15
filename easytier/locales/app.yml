@@ -147,6 +147,15 @@ core_clap:
   latency_first:
     en: "latency first mode, will try to relay traffic with lowest latency path, default is using shortest path"
     zh-CN: "延迟优先模式，将尝试使用最低延迟路径转发流量，默认使用最短路径"
+  quality_first:
+    en: "quality-first mode, prefer reliable links over faster lossy ones, default is disabled"
+    zh-CN: "质量优先模式，优先选择可靠链路而非更快但易丢包的链路，默认关闭"
+  quality_loss_weight:
+    en: "quality-first loss weight (1-100), default is 2"
+    zh-CN: "质量优先丢包权重（1-100），默认是 2"
+  quality_hop_penalty:
+    en: "quality-first per-hop penalty in points (0-1000), default is 5"
+    zh-CN: "质量优先每跳惩罚点数（0-1000），默认是 5"
   exit_nodes:
     en: "exit nodes to forward all traffic to, a virtual ipv4 address, priority is determined by the order of the list"
     zh-CN: "转发所有流量的出口节点，虚拟IPv4地址，优先级由列表顺序决定"
