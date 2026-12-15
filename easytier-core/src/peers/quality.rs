@@ -36,7 +36,6 @@ impl QualityProfile {
     /// Validated profile from a wire form: only the current version and
     /// the configured value ranges (weight 1-100, hop penalty 0-1,000)
     /// are accepted; anything else is not a usable profile.
-    #[allow(dead_code)] // Remote profiles are validated by weighted routing.
     pub(crate) fn from_wire_profile(wire: &RoutingQualityProfile) -> Option<Self> {
         (wire.version == ROUTING_QUALITY_PROFILE_VERSION
             && (1..=100).contains(&wire.weight)

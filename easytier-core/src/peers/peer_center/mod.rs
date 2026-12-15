@@ -6,6 +6,7 @@
 // it's used to reduce the cost to exchange infos between peers.
 
 pub mod instance;
+pub mod quality_updates;
 mod server;
 
 #[derive(thiserror::Error, Debug, serde::Deserialize, serde::Serialize)]

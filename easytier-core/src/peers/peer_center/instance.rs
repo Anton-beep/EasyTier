@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -20,7 +19,7 @@ use crate::{
     proto::{
         core_peer::peer::Route as CoreRoute,
         peer_rpc::{
-            GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, GlobalPeerMap, PeerCenterRpc,
+            GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, PeerCenterRpc,
             PeerCenterRpcClientFactory, PeerCenterRpcServer, PeerInfoForGlobalMap,
             ReportPeersRequest, ReportPeersResponse,
         },
@@ -28,7 +27,11 @@ use crate::{
     },
 };
 
-use super::{Digest, Error, server::PeerCenterServer};
+use super::{
+    Error,
+    quality_updates::{MapSnapshot, ReportState},
+    server::PeerCenterServer,
+};
 
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(&, Arc, Box)]
@@ -167,8 +170,7 @@ impl PeerCenterBase {
 
 #[derive(Clone)]
 pub struct PeerCenterInstanceService {
-    global_peer_map: Arc<RwLock<GlobalPeerMap>>,
-    global_peer_map_digest: Arc<AtomicCell<Digest>>,
+    map_snapshot: Arc<RwLock<MapSnapshot>>,
 }
 
 #[async_trait::async_trait]
@@ -180,10 +182,10 @@ impl PeerCenterRpc for PeerCenterInstanceService {
         _: BaseController,
         _: GetGlobalPeerMapRequest,
     ) -> Result<GetGlobalPeerMapResponse, rpc_types::error::Error> {
-        let global_peer_map = self.global_peer_map.read().unwrap();
+        let snapshot = self.map_snapshot.read().unwrap();
         Ok(GetGlobalPeerMapResponse {
-            global_peer_map: global_peer_map.map.clone(),
-            digest: Some(self.global_peer_map_digest.load()),
+            global_peer_map: snapshot.map().clone(),
+            digest: Some(snapshot.effective_digest_at(Instant::now())),
         })
     }
 
@@ -200,9 +202,7 @@ pub struct PeerCenterInstance {
     peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
 
     client: Arc<PeerCenterBase>,
-    global_peer_map: Arc<RwLock<GlobalPeerMap>>,
-    global_peer_map_digest: Arc<AtomicCell<Digest>>,
-    global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+    map_snapshot: Arc<RwLock<MapSnapshot>>,
 }
 
 impl PeerCenterInstance {
@@ -210,16 +210,15 @@ impl PeerCenterInstance {
         PeerCenterInstance {
             peer_mgr: peer_mgr.clone(),
             client: Arc::new(PeerCenterBase::new(peer_mgr.clone())),
-            global_peer_map: Arc::new(RwLock::new(GlobalPeerMap::default())),
-            global_peer_map_digest: Arc::new(AtomicCell::new(Digest::default())),
-            global_peer_map_update_time: Arc::new(AtomicCell::new(Instant::now())),
+            map_snapshot: Arc::new(RwLock::new(MapSnapshot::new())),
         }
     }
 
     pub fn global_peer_map_snapshot(&self) -> GetGlobalPeerMapResponse {
+        let snapshot = self.map_snapshot.read().unwrap();
         GetGlobalPeerMapResponse {
-            global_peer_map: self.global_peer_map.read().unwrap().map.clone(),
-            digest: Some(self.global_peer_map_digest.load()),
+            global_peer_map: snapshot.map().clone(),
+            digest: Some(snapshot.effective_digest_at(Instant::now())),
         }
     }
 
@@ -235,36 +234,32 @@ impl PeerCenterInstance {
 
     async fn init_get_global_info_job(&self) {
         struct Ctx {
-            global_peer_map: Arc<RwLock<GlobalPeerMap>>,
-            global_peer_map_digest: Arc<AtomicCell<Digest>>,
-            global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+            map_snapshot: Arc<RwLock<MapSnapshot>>,
         }
 
         let ctx = Arc::new(Ctx {
-            global_peer_map: self.global_peer_map.clone(),
-            global_peer_map_digest: self.global_peer_map_digest.clone(),
-            global_peer_map_update_time: self.global_peer_map_update_time.clone(),
+            map_snapshot: self.map_snapshot.clone(),
         });
 
         self.client
             .init_periodic_job(ctx, |client, ctx| async move {
-                if ctx
-                    .job_ctx
-                    .global_peer_map_update_time
-                    .load()
-                    .elapsed()
-                    .as_secs()
-                    > 120
-                {
-                    ctx.job_ctx.global_peer_map_digest.store(Digest::default());
-                }
+                let center_peer = ctx.center_peer.load();
+                // Materialize clock-based expiry even while fetches
+                // keep failing, and reset the federation digest when
+                // the center changed so a digest coincidence with the
+                // old center cannot keep the old map fresh.
+                let digest = {
+                    let now = Instant::now();
+                    let mut snapshot = ctx.job_ctx.map_snapshot.write().unwrap();
+                    snapshot.expire_at(now);
+                    snapshot.observe_center(center_peer, now);
+                    snapshot.effective_digest_at(now)
+                };
 
                 let ret = client
                     .get_global_peer_map(
                         BaseController::default(),
-                        GetGlobalPeerMapRequest {
-                            digest: ctx.job_ctx.global_peer_map_digest.load(),
-                        },
+                        GetGlobalPeerMapRequest { digest },
                     )
                     .await;
 
@@ -277,7 +272,19 @@ impl PeerCenterInstance {
                 };
 
                 if resp == GetGlobalPeerMapResponse::default() {
-                    // digest match, no need to update
+                    // Digest match: a successful response that extends
+                    // freshness without bumping the content generation.
+                    let accepted = ctx.job_ctx.map_snapshot.write().unwrap().apply_response(
+                        center_peer,
+                        &resp,
+                        Instant::now(),
+                    );
+                    if !accepted {
+                        tracing::warn!(
+                            ?center_peer,
+                            "rejected unchanged global map response from non-current center"
+                        );
+                    }
                     return Ok(15000);
                 }
 
@@ -287,15 +294,17 @@ impl PeerCenterInstance {
                     resp.digest
                 );
 
-                *ctx.job_ctx.global_peer_map.write().unwrap() = GlobalPeerMap {
-                    map: resp.global_peer_map,
-                };
-                ctx.job_ctx
-                    .global_peer_map_digest
-                    .store(resp.digest.unwrap_or_default());
-                ctx.job_ctx
-                    .global_peer_map_update_time
-                    .store(Instant::now());
+                let accepted = ctx.job_ctx.map_snapshot.write().unwrap().apply_response(
+                    center_peer,
+                    &resp,
+                    Instant::now(),
+                );
+                if !accepted {
+                    tracing::warn!(
+                        ?center_peer,
+                        "rejected global map response from non-current center"
+                    );
+                }
 
                 Ok(15000)
             })
@@ -305,33 +314,27 @@ impl PeerCenterInstance {
     async fn init_report_peers_job(&self) {
         struct Ctx {
             peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
-            last_report_peers: Mutex<BTreeSet<PeerId>>,
-
-            last_center_peer: AtomicCell<PeerId>,
-            last_report_time: AtomicCell<Instant>,
+            report_state: Mutex<ReportState>,
         }
         let ctx = Arc::new(Ctx {
             peer_mgr: self.peer_mgr.clone(),
-            last_report_peers: Mutex::new(BTreeSet::new()),
-            last_center_peer: AtomicCell::new(PeerId::default()),
-            last_report_time: AtomicCell::new(Instant::now()),
+            report_state: Mutex::new(ReportState::new()),
         });
 
         self.client
             .init_periodic_job(ctx, |client, ctx| async move {
                 let my_node_id = ctx.my_peer_id;
+                let center_peer = ctx.center_peer.load();
                 let peers = ctx.job_ctx.peer_mgr.list_peers().await;
-                let peer_list = peers.direct_peers.keys().copied().collect();
-                let job_ctx = &ctx.job_ctx;
 
-                // only report when:
-                // 1. center peer changed
-                // 2. last report time is more than 60 seconds
-                // 3. peers changed
-                if ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
-                    && job_ctx.last_report_time.load().elapsed().as_secs() < 60
-                    && *job_ctx.last_report_peers.lock().await == peer_list
-                {
+                // Legacy triggers (center/topology change, 60 s
+                // refresh) plus sustained material quality changes;
+                // see ReportState. The 5 s sleep is the check cadence.
+                let should_report = {
+                    let mut state = ctx.job_ctx.report_state.lock().await;
+                    state.should_report(center_peer, &peers, Instant::now())
+                };
+                if !should_report {
                     return Ok(5000);
                 }
 
@@ -340,15 +343,16 @@ impl PeerCenterInstance {
                         BaseController::default(),
                         ReportPeersRequest {
                             my_peer_id: my_node_id,
-                            peer_infos: Some(peers),
+                            peer_infos: Some(peers.clone()),
                         },
                     )
                     .await;
 
                 if ret.is_ok() {
-                    ctx.job_ctx.last_center_peer.store(ctx.center_peer.load());
-                    *ctx.job_ctx.last_report_peers.lock().await = peer_list;
-                    ctx.job_ctx.last_report_time.store(Instant::now());
+                    // Only a successful send advances the baseline;
+                    // a failure keeps reporting on the next check.
+                    let mut state = ctx.job_ctx.report_state.lock().await;
+                    state.acknowledge(center_peer, peers, Instant::now());
                 } else {
                     tracing::error!("report peers to center server got error result: {:?}", ret);
                 }
@@ -360,61 +364,197 @@ impl PeerCenterInstance {
 
     pub fn get_rpc_service(&self) -> PeerCenterInstanceService {
         PeerCenterInstanceService {
-            global_peer_map: self.global_peer_map.clone(),
-            global_peer_map_digest: self.global_peer_map_digest.clone(),
+            map_snapshot: self.map_snapshot.clone(),
         }
     }
 
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
-        struct RouteCostCalculatorImpl {
-            global_peer_map: Arc<RwLock<GlobalPeerMap>>,
+        Box::new(PeerCenterCostCalculator::new(self.map_snapshot.clone()))
+    }
+}
 
-            global_peer_map_clone: GlobalPeerMap,
+/// Route-cost calculator over a frozen [`MapSnapshot`].
+///
+/// `begin_update` freezes the shared snapshot under its single read
+/// lock and captures its effective generation at that instant;
+/// `end_update` acknowledges only that generation, so a newer map or
+/// a stale transition arriving during a rebuild leaves `need_update`
+/// pending. Task 6 exposes the frozen snapshot through
+/// `RouteCostCalculatorInterface::quality_snapshot`.
+struct PeerCenterCostCalculator {
+    snapshot: Arc<RwLock<MapSnapshot>>,
+    frozen: MapSnapshot,
+    frozen_fresh: bool,
+    frozen_generation: u64,
+    acknowledged_generation: u64,
+}
 
-            last_update_time: AtomicCell<Instant>,
-            global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+impl PeerCenterCostCalculator {
+    fn new(snapshot: Arc<RwLock<MapSnapshot>>) -> Self {
+        let generation = snapshot.read().unwrap().generation();
+        Self {
+            snapshot,
+            frozen: MapSnapshot::new(),
+            frozen_fresh: false,
+            frozen_generation: generation,
+            acknowledged_generation: generation.wrapping_sub(1),
         }
+    }
 
-        impl RouteCostCalculatorImpl {
-            fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
-                self.global_peer_map_clone
-                    .map
-                    .get(&src)
-                    .and_then(|src_peer_info| src_peer_info.direct_peers.get(&dst))
-                    .map(|info| info.latency_ms)
-            }
+    fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
+        self.frozen
+            .map()
+            .get(&src)
+            .and_then(|src_peer_info| src_peer_info.direct_peers.get(&dst))
+            .map(|info| info.latency_ms)
+    }
+
+    /// The frozen snapshot captured by the last `begin_update`, when
+    /// it was fresh at capture time. Prepared for Task 6's
+    /// `RouteCostCalculatorInterface::quality_snapshot`.
+    fn quality_snapshot(&self) -> Option<&MapSnapshot> {
+        self.frozen_fresh.then_some(&self.frozen)
+    }
+}
+
+impl RouteCostCalculatorInterface for PeerCenterCostCalculator {
+    fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
+        if let Some(cost) = self.directed_cost(src, dst) {
+            return cost;
         }
+        self.directed_cost(dst, src).unwrap_or(500)
+    }
 
-        impl RouteCostCalculatorInterface for RouteCostCalculatorImpl {
-            fn calculate_cost(&self, src: PeerId, dst: PeerId) -> i32 {
-                if let Some(cost) = self.directed_cost(src, dst) {
-                    return cost;
-                }
-                self.directed_cost(dst, src).unwrap_or(500)
-            }
+    fn begin_update(&mut self) {
+        let now = Instant::now();
+        let snapshot = self.snapshot.read().unwrap();
+        self.frozen = snapshot.clone();
+        self.frozen_fresh = self.frozen.is_fresh_at(now);
+        self.frozen_generation = self.frozen.generation_at(now);
+    }
 
-            fn begin_update(&mut self) {
-                let global_peer_map = self.global_peer_map.read().unwrap();
-                self.global_peer_map_clone = global_peer_map.clone();
-            }
+    fn end_update(&mut self) {
+        self.acknowledged_generation = self.frozen_generation;
+    }
 
-            fn end_update(&mut self) {
-                self.last_update_time
-                    .store(self.global_peer_map_update_time.load());
-            }
+    fn need_update(&self) -> bool {
+        // The effective generation includes clock-based expiry, so a
+        // stale transition is visible even if every fetch is failing.
+        let snapshot = self.snapshot.read().unwrap();
+        snapshot.generation_at(Instant::now()) != self.acknowledged_generation
+    }
 
-            fn need_update(&self) -> bool {
-                self.last_update_time.load() < self.global_peer_map_update_time.load()
-            }
-        }
-
-        Box::new(RouteCostCalculatorImpl {
-            global_peer_map: self.global_peer_map.clone(),
-            global_peer_map_clone: GlobalPeerMap::default(),
-            last_update_time: AtomicCell::new(
-                self.global_peer_map_update_time.load() - Duration::from_secs(1),
+    fn dump(&self) -> String {
+        match self.quality_snapshot() {
+            Some(snapshot) => format!(
+                "peer-center snapshot center={} generation={} digest={}",
+                snapshot.center(),
+                snapshot.generation(),
+                snapshot.digest()
             ),
-            global_peer_map_update_time: self.global_peer_map_update_time.clone(),
-        })
+            None => "peer-center snapshot stale or empty".to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::peer_rpc::{DirectConnectedPeerInfo, PeerInfoForGlobalMap};
+
+    fn response(rtt_ms: i32, digest: u64) -> GetGlobalPeerMapResponse {
+        GetGlobalPeerMapResponse {
+            global_peer_map: [(
+                99,
+                PeerInfoForGlobalMap {
+                    direct_peers: [(
+                        100,
+                        DirectConnectedPeerInfo {
+                            latency_ms: rtt_ms,
+                            ..Default::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            digest: Some(digest),
+        }
+    }
+
+    fn calculator_with(
+        response: &GetGlobalPeerMapResponse,
+        at: Instant,
+    ) -> Arc<RwLock<MapSnapshot>> {
+        let snapshot = Arc::new(RwLock::new(MapSnapshot::new()));
+        {
+            let mut snap = snapshot.write().unwrap();
+            assert!(snap.observe_center(7, at));
+            assert!(snap.apply_response(7, response, at));
+        }
+        snapshot
+    }
+
+    #[test]
+    fn quality_calculator_acknowledges_only_captured_generation() {
+        let now = Instant::now();
+        let shared = calculator_with(&response(10, 42), now);
+        let mut calc = PeerCenterCostCalculator::new(shared.clone());
+
+        calc.begin_update();
+        let frozen = calc.quality_snapshot().expect("fresh snapshot");
+        assert_eq!(frozen.digest(), 42);
+        assert_eq!(calc.calculate_cost(99, 100), 10);
+
+        // A newer map arriving during the rebuild stays pending after
+        // end_update acknowledges only the captured generation.
+        {
+            let mut snap = shared.write().unwrap();
+            assert!(snap.apply_response(7, &response(20, 43), now));
+        }
+        calc.end_update();
+        assert!(calc.need_update());
+
+        calc.begin_update();
+        calc.end_update();
+        assert!(!calc.need_update());
+        assert_eq!(calc.calculate_cost(99, 100), 20);
+    }
+
+    #[test]
+    fn quality_calculator_clock_expiry_and_identical_recovery() {
+        let past = Instant::now() - Duration::from_secs(181);
+        let shared = calculator_with(&response(10, 42), past);
+        let generation = shared.read().unwrap().generation();
+        let mut calc = PeerCenterCostCalculator {
+            snapshot: shared.clone(),
+            frozen: MapSnapshot::new(),
+            frozen_fresh: false,
+            frozen_generation: generation,
+            acknowledged_generation: generation,
+        };
+
+        // No fetch intervenes: need_update sees the stale transition
+        // from the clock alone.
+        assert!(calc.need_update());
+        calc.begin_update();
+        assert!(calc.quality_snapshot().is_none());
+        calc.end_update();
+        assert!(!calc.need_update());
+
+        // Recovery with an identical map and digest is a new
+        // generation and rebuilds out of fallback.
+        {
+            let mut snap = shared.write().unwrap();
+            assert!(snap.apply_response(7, &response(10, 42), Instant::now()));
+        }
+        assert!(calc.need_update());
+        calc.begin_update();
+        assert!(calc.quality_snapshot().is_some());
+        calc.end_update();
+        assert!(!calc.need_update());
     }
 }
