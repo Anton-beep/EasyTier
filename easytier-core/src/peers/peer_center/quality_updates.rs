@@ -22,6 +22,11 @@ pub const MAP_FETCH_INTERVAL: Duration = Duration::from_secs(15);
 /// A map with no successful response for this long is stale: its digest
 /// is forced to zero and quality routing falls back.
 pub const MAP_STALE_AFTER: Duration = Duration::from_secs(180);
+/// Legacy periodic full sync: once the last *full* map response is
+/// more than this old (`as_secs() > 120`), the next fetch request
+/// again sends digest zero. Separate from freshness: unchanged-digest
+/// successes extend freshness without moving this deadline.
+pub const MAP_FULL_REFRESH_AFTER: Duration = Duration::from_secs(120);
 
 /// Reporting state for one peer-center client job.
 ///
@@ -153,14 +158,18 @@ impl ReportState {
 /// unchanged-digest successes extend freshness without bumping the
 /// generation, while entering stale, recovering from stale (even with
 /// an identical map) and replacing the center each bump it exactly
-/// once. Time is passed explicitly so tests are deterministic; the
-/// production caller passes `Instant::now()`.
+/// once. The time of the last full response (`last_full`) separately
+/// drives the legacy periodic full-fetch request digest and is moved
+/// only by accepted full responses. Time is passed explicitly so
+/// tests are deterministic; the production caller passes
+/// `Instant::now()`.
 #[derive(Clone, Debug)]
 pub struct MapSnapshot {
     map: BTreeMap<PeerId, PeerInfoForGlobalMap>,
     center: PeerId,
     digest: Digest,
     last_success: Option<Instant>,
+    last_full: Option<Instant>,
     generation: u64,
     stale: bool,
 }
@@ -178,6 +187,7 @@ impl MapSnapshot {
             center: PeerId::default(),
             digest: Digest::default(),
             last_success: None,
+            last_full: None,
             generation: 0,
             stale: true,
         }
@@ -203,6 +213,10 @@ impl MapSnapshot {
         self.last_success
     }
 
+    pub fn last_full(&self) -> Option<Instant> {
+        self.last_full
+    }
+
     fn clock_expired(&self, now: Instant) -> bool {
         self.last_success
             .is_none_or(|t| now.saturating_duration_since(t) >= MAP_STALE_AFTER)
@@ -221,6 +235,26 @@ impl MapSnapshot {
             Digest::default()
         } else {
             self.digest
+        }
+    }
+
+    /// Digest sent with the next fetch request: zero when stale, or
+    /// when the last full response is more than
+    /// [`MAP_FULL_REFRESH_AFTER`] old (`as_secs() > 120`, the legacy
+    /// periodic-full-sync reset). Unlike [`Self::effective_digest_at`]
+    /// this never changes the stored/public digest or generation.
+    pub fn request_digest_at(&self, now: Instant) -> Digest {
+        if self.is_stale_at(now) {
+            return Digest::default();
+        }
+        match self.last_full {
+            Some(last_full)
+                if now.saturating_duration_since(last_full).as_secs()
+                    <= MAP_FULL_REFRESH_AFTER.as_secs() =>
+            {
+                self.digest
+            }
+            _ => Digest::default(),
         }
     }
 
@@ -255,6 +289,7 @@ impl MapSnapshot {
         }
         self.center = center;
         self.digest = Digest::default();
+        self.last_full = None;
         self.stale = true;
         self.generation = self.generation.wrapping_add(1);
         true
@@ -298,6 +333,7 @@ impl MapSnapshot {
         self.map = resp.global_peer_map.clone();
         self.digest = resp.digest.unwrap_or_default();
         self.last_success = Some(now);
+        self.last_full = Some(now);
         self.stale = false;
         true
     }
@@ -555,5 +591,56 @@ mod tests {
         assert!(snap.apply_response(9, &full_response(&[(99, 25)], 42), at(30)));
         assert!(snap.is_fresh_at(at(30)));
         assert_eq!(snap.generation(), before + 1);
+    }
+
+    #[test]
+    fn quality_map_periodic_full_refresh() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let unchanged = GetGlobalPeerMapResponse::default();
+
+        let mut snap = MapSnapshot::new();
+        assert!(snap.observe_center(7, t0));
+        assert!(snap.apply_response(7, &full_response(&[(99, 25)], 42), t0));
+        let generation0 = snap.generation();
+        assert_eq!(snap.last_full(), Some(t0));
+        assert_eq!(snap.request_digest_at(t0), 42);
+
+        // Legacy periodic full sync: the request digest resets once
+        // the last full map is more than 120 s old (as_secs), separate
+        // from the 180 s freshness expiry. Unchanged successes do not
+        // move last_full, so the reset stays due.
+        assert!(snap.apply_response(7, &unchanged, at(100)));
+        assert_eq!(snap.generation(), generation0);
+        assert_eq!(snap.last_full(), Some(t0));
+        assert_eq!(snap.request_digest_at(at(120)), 42);
+        assert_eq!(snap.request_digest_at(at(121)), 0);
+        // Still fresh with the public digest intact: only the next
+        // fetch request is forced back to a full response.
+        assert!(snap.is_fresh_at(at(121)));
+        assert_eq!(snap.effective_digest_at(at(121)), 42);
+
+        // A failed refresh leaves last_full untouched, so the next
+        // fetch still requests a full map (retry).
+        assert_eq!(snap.request_digest_at(at(122)), 0);
+        assert_eq!(snap.last_full(), Some(t0));
+
+        // An unchanged success extends 180 s freshness from itself
+        // while the periodic full request remains due.
+        assert!(snap.apply_response(7, &unchanged, at(140)));
+        assert_eq!(snap.last_success(), Some(at(140)));
+        assert_eq!(snap.last_full(), Some(t0));
+        assert_eq!(snap.request_digest_at(at(140)), 0);
+        assert!(snap.is_fresh_at(at(319)));
+        assert!(snap.is_stale_at(at(320)));
+
+        // The identical full response is accepted, moves last_full,
+        // and does not bump the generation (no rebuild).
+        assert!(snap.apply_response(7, &full_response(&[(99, 25)], 42), at(150)));
+        assert_eq!(snap.generation(), generation0);
+        assert_eq!(snap.last_full(), Some(at(150)));
+        assert_eq!(snap.request_digest_at(at(150)), 42);
+        assert_eq!(snap.request_digest_at(at(270)), 42);
+        assert_eq!(snap.request_digest_at(at(271)), 0);
     }
 }

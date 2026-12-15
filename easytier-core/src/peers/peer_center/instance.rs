@@ -247,13 +247,17 @@ impl PeerCenterInstance {
                 // Materialize clock-based expiry even while fetches
                 // keep failing, and reset the federation digest when
                 // the center changed so a digest coincidence with the
-                // old center cannot keep the old map fresh.
+                // old center cannot keep the old map fresh. The
+                // request digest is separately zeroed for the legacy
+                // periodic full sync (>120 s since the last full
+                // response); a failed fetch applies nothing, so the
+                // next loop retries the full request.
                 let digest = {
                     let now = Instant::now();
                     let mut snapshot = ctx.job_ctx.map_snapshot.write().unwrap();
                     snapshot.expire_at(now);
                     snapshot.observe_center(center_peer, now);
-                    snapshot.effective_digest_at(now)
+                    snapshot.request_digest_at(now)
                 };
 
                 let ret = client
@@ -555,6 +559,38 @@ mod tests {
         calc.begin_update();
         assert!(calc.quality_snapshot().is_some());
         calc.end_update();
+        assert!(!calc.need_update());
+    }
+
+    #[test]
+    fn quality_calculator_periodic_full_refresh_needs_no_rebuild() {
+        // Full map 121 s ago, freshness extended by an unchanged
+        // success 10 s ago: a periodic full fetch is due, but the
+        // snapshot generation and rebuild state are unchanged.
+        let now = Instant::now();
+        let shared = calculator_with(&response(10, 42), now - Duration::from_secs(121));
+        {
+            let mut snap = shared.write().unwrap();
+            assert!(snap.apply_response(
+                7,
+                &GetGlobalPeerMapResponse::default(),
+                now - Duration::from_secs(10)
+            ));
+            assert_eq!(snap.request_digest_at(now), 0);
+            assert_eq!(snap.effective_digest_at(now), 42);
+        }
+        let mut calc = PeerCenterCostCalculator::new(shared.clone());
+        calc.begin_update();
+        calc.end_update();
+        assert!(!calc.need_update());
+
+        // The identical periodic full response is accepted with no
+        // rebuild, and the request digest returns to the stored one.
+        {
+            let mut snap = shared.write().unwrap();
+            assert!(snap.apply_response(7, &response(10, 42), now));
+            assert_eq!(snap.request_digest_at(now), 42);
+        }
         assert!(!calc.need_update());
     }
 }
