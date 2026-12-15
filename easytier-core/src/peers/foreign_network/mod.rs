@@ -89,15 +89,33 @@ fn build_foreign_peer_context(
 ) -> Arc<CorePeerContext> {
     let parent_context_dyn: ArcPeerContext = parent_context.clone();
     let parent_flags = parent_context_dyn.flags();
-    // Foreign defaults must never carry unresolved protobuf-zero quality
-    // values: a zero weight is outside the valid 1-100 range, so it marks
-    // the whole quality triple as unresolved and it resolves to the
-    // configured defaults instead. A valid weight leaves an explicit
-    // hop penalty of zero untouched.
-    if flags.quality_loss_weight == 0 {
+    // Quality profile propagation: production foreign defaults are built
+    // from a default configuration, so they must inherit the parent's
+    // resolved quality triple exactly instead of silently disabling a
+    // configured parent profile. An unresolved (protobuf-zero) or
+    // default foreign triple inherits; an explicit non-default foreign
+    // triple is preserved. Only the three quality fields are copied;
+    // unrelated foreign-default flags keep their own values. A parent
+    // with unresolved values resolves to the configured defaults.
+    {
         let defaults = Flags::defaults();
-        flags.quality_loss_weight = defaults.quality_loss_weight;
-        flags.quality_hop_penalty = defaults.quality_hop_penalty;
+        let (parent_weight, parent_hop) = if parent_flags.quality_loss_weight == 0 {
+            (defaults.quality_loss_weight, defaults.quality_hop_penalty)
+        } else {
+            (
+                parent_flags.quality_loss_weight,
+                parent_flags.quality_hop_penalty,
+            )
+        };
+        let foreign_triple_is_default = flags.quality_loss_weight == 0
+            || (flags.quality_first == defaults.quality_first
+                && flags.quality_loss_weight == defaults.quality_loss_weight
+                && flags.quality_hop_penalty == defaults.quality_hop_penalty);
+        if foreign_triple_is_default {
+            flags.quality_first = parent_flags.quality_first;
+            flags.quality_loss_weight = parent_weight;
+            flags.quality_hop_penalty = parent_hop;
+        }
     }
     flags.disable_relay_kcp = !parent_flags.enable_relay_foreign_network_kcp;
     flags.disable_relay_quic = !parent_flags.enable_relay_foreign_network_quic;
@@ -1943,6 +1961,84 @@ mod tests {
     }
 
     #[test]
+    fn quality_foreign_context_inherits_parent_profile() {
+        fn parent_context(flags: Flags) -> Arc<CorePeerContext> {
+            let mut snapshot = PeerRuntimeSnapshot::default();
+            snapshot.flags = flags;
+            Arc::new(CorePeerContext::new(
+                CoreRuntimeConfigStore::new(CoreRuntimeConfig::default(), Arc::new(snapshot)),
+                Arc::new(()),
+                CorePeerContextAdapters {
+                    stun_info_source: None,
+                    events: Arc::new(()),
+                    credential_storage: None,
+                },
+            ))
+        }
+
+        fn quality_triple(flags: &Flags) -> (bool, u32, u32) {
+            (
+                flags.quality_first,
+                flags.quality_loss_weight,
+                flags.quality_hop_penalty,
+            )
+        }
+
+        let network = NetworkIdentity::new("foreign".to_owned(), "secret".to_owned());
+        // Parent with an enabled custom profile (explicit hop penalty 0).
+        let parent = parent_context(Flags {
+            quality_first: true,
+            quality_loss_weight: 7,
+            quality_hop_penalty: 0,
+            ..Default::default()
+        });
+
+        // Production foreign defaults come from a default TOML
+        // configuration, so they carry the resolved default triple and
+        // must inherit the parent's configured profile exactly,
+        // instead of silently disabling quality routing.
+        let foreign = build_foreign_peer_context(&network, &parent, false, Flags::defaults());
+        assert_eq!(quality_triple(&foreign.flags()), (true, 7, 0));
+
+        // Unresolved protobuf-zero defaults inherit the parent too.
+        let foreign = build_foreign_peer_context(
+            &network,
+            &parent,
+            false,
+            Flags {
+                mtu: 1400,
+                ..Default::default()
+            },
+        );
+        assert_eq!(quality_triple(&foreign.flags()), (true, 7, 0));
+        assert_eq!(foreign.flags().mtu, 1400);
+
+        // An explicit non-default foreign quality triple is preserved.
+        let foreign = build_foreign_peer_context(
+            &network,
+            &parent,
+            false,
+            Flags {
+                quality_first: true,
+                quality_loss_weight: 9,
+                quality_hop_penalty: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(quality_triple(&foreign.flags()), (true, 9, 3));
+
+        // Only the quality triple propagates: unrelated foreign-default
+        // flags (here mtu/whitelist from the default flags) are untouched
+        // by a parent with different values for them. The parent above
+        // uses default mtu, so a foreign default mtu survives (asserted
+        // in the unresolved case). A disabled parent with unresolved
+        // values resolves to the configured defaults.
+        let parent = parent_context(Flags::default());
+        let foreign = build_foreign_peer_context(&network, &parent, false, Flags::defaults());
+        assert_eq!(quality_triple(&foreign.flags()), (false, 2, 5));
+    }
+
+    #[test]
     fn foreign_context_resources_are_assembled_in_core() {
         let mut parent_snapshot = PeerRuntimeSnapshot::default();
         parent_snapshot.runtime.core.node.hostname = Some("parent".to_owned());
@@ -2011,8 +2107,8 @@ mod tests {
         assert!(foreign.flags().disable_relay_quic);
         assert_eq!(foreign.flags().socket_mark, Some(7));
         assert_eq!(foreign.flags().mtu, 1400);
-        // Foreign defaults built from unresolved flags carry resolved
-        // quality values, never a protobuf-zero loss weight.
+        // Foreign defaults built from unresolved flags inherit the
+        // parent's resolved quality triple, never protobuf-zero values.
         assert_eq!(
             (
                 foreign.flags().quality_first,

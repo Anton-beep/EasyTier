@@ -146,10 +146,7 @@ impl PeerRuntimeSnapshot {
             p2p_enabled: !flags.disable_p2p,
             relay_peer_rpc: flags.relay_all_peer_rpc,
             relay_data: !flags.disable_relay_data,
-            // Portable policy has no quality fields of its own; carry the
-            // weighted-forwarding request so portable snapshots do not
-            // silently lose a quality-first-only configuration.
-            latency_first: flags.weighted_forwarding(),
+            latency_first: flags.latency_first,
             encryption_required: flags.enable_encryption,
         };
         let traffic = TrafficConfig {
@@ -1163,14 +1160,28 @@ pub(crate) mod tests {
             }
         }
 
-        // Disabling quality-first restores the legacy latency-first policy,
-        // and the portable peer policy carries the weighted request so a
-        // portable snapshot does not lose it.
+        // The main snapshot carries the original resolved flag triple
+        // and the user's configured legacy latency setting verbatim.
+        // Weighted forwarding is computed only at forwarding seams
+        // from snapshot.flags; the portable peer-policy DTO keeps the
+        // raw legacy flag and is never overloaded with the weighted
+        // request.
         let mut flags = Flags::default();
         flags.quality_first = true;
+        flags.quality_loss_weight = 7;
+        flags.quality_hop_penalty = 0;
         let snapshot =
             PeerRuntimeSnapshot::from_host_input(host_snapshot_input(flags.clone(), None));
-        assert!(snapshot.runtime.core.peer_policy.latency_first);
+        assert_eq!(
+            (
+                snapshot.flags.quality_first,
+                snapshot.flags.quality_loss_weight,
+                snapshot.flags.quality_hop_penalty,
+                snapshot.flags.latency_first
+            ),
+            (true, 7, 0, false)
+        );
+        assert!(!snapshot.runtime.core.peer_policy.latency_first);
         flags.quality_first = false;
         let snapshot =
             PeerRuntimeSnapshot::from_host_input(host_snapshot_input(flags.clone(), None));
