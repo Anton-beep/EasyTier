@@ -19,6 +19,7 @@ use crate::{
         },
     },
     proto::{
+        common::PeerFeatureFlag,
         core_peer::peer::Route as CoreRoute,
         peer_rpc::{
             GetGlobalPeerMapRequest, GetGlobalPeerMapResponse, PeerCenterRpc,
@@ -31,7 +32,7 @@ use crate::{
 
 use super::{
     Error,
-    quality_updates::{MAP_FETCH_INTERVAL, MapSnapshot, ReportState},
+    quality_updates::{MAP_FETCH_INTERVAL, MapSnapshot, REPORT_CHECK_INTERVAL, ReportState},
     server::PeerCenterServer,
 };
 
@@ -43,13 +44,70 @@ pub trait PeerCenterPeerManagerTrait: Send + Sync + 'static {
     fn network_name(&self) -> String;
     fn get_rpc_mgr(&self) -> Weak<PeerRpcManager>;
     async fn list_routes(&self) -> Vec<CoreRoute>;
+    /// Feature flags this peer advertises to the network.
+    fn feature_flags(&self) -> PeerFeatureFlag;
+}
+
+/// Peer center a periodic job talks to.
+///
+/// Every peer, old or new, shares the `Primary` center. Centers older
+/// than quality routing strip its fields, so when the elected primary
+/// does not advertise `quality_peer_center`, quality-first peers also
+/// report to and fetch from a `Quality` center elected among
+/// themselves. The primary map keeps supplying legacy latency, so old
+/// and new peers still compute identical fallback costs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CenterRole {
+    Primary,
+    Quality,
+}
+
+/// Center for `role`, or `None` when that role has nothing to do: no
+/// routes yet, or no separate quality center is needed or available.
+fn elect_center(
+    role: CenterRole,
+    my_peer_id: PeerId,
+    my_flags: PeerFeatureFlag,
+    routes: &[CoreRoute],
+) -> Option<PeerId> {
+    if routes.is_empty() {
+        return None;
+    }
+    // Smallest peer id wins; public servers are never elected by others.
+    let candidates = || {
+        routes.iter().filter_map(|route| {
+            let flags = route.feature_flag.unwrap_or_default();
+            (!flags.is_public_server).then_some((route.peer_id, flags))
+        })
+    };
+    let primary = candidates()
+        .map(|(peer_id, _)| peer_id)
+        .chain([my_peer_id])
+        .min();
+    if role == CenterRole::Primary {
+        return primary;
+    }
+    if !my_flags.quality_peer_center {
+        return None;
+    }
+    candidates()
+        .chain((!my_flags.is_public_server).then_some((my_peer_id, my_flags)))
+        .filter(|(_, flags)| flags.quality_peer_center)
+        .map(|(peer_id, _)| peer_id)
+        .min()
+        .filter(|center| Some(*center) != primary)
 }
 
 struct PeerCenterBase {
     peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
     my_peer_id: PeerId,
     tasks: Mutex<JoinSet<()>>,
-    lock: Arc<Mutex<()>>,
+    /// Serializes the RPCs of one role; the roles never wait for each
+    /// other, so an unreachable quality center cannot delay the primary.
+    primary_lock: Arc<Mutex<()>>,
+    quality_lock: Arc<Mutex<()>>,
+    /// See [`PeerCenterInstance::quality_snapshot`].
+    quality_snapshot: Arc<RwLock<MapSnapshot>>,
 }
 
 struct PeridicJobCtx<T> {
@@ -70,23 +128,16 @@ impl PeerCenterBase {
         Ok(())
     }
 
-    async fn select_center_peer(peer_mgr: &dyn PeerCenterPeerManagerTrait) -> Option<PeerId> {
-        let peers = peer_mgr.list_routes().await;
-        if peers.is_empty() {
+    async fn select_center_peer(
+        peer_mgr: &dyn PeerCenterPeerManagerTrait,
+        role: CenterRole,
+    ) -> Option<PeerId> {
+        let my_flags = peer_mgr.feature_flags();
+        if role == CenterRole::Quality && !my_flags.quality_peer_center {
             return None;
         }
-        // find peer with alphabetical smallest id.
-        let mut min_peer = peer_mgr.my_peer_id();
-        for peer in peers
-            .iter()
-            .filter(|r| r.feature_flag.map(|r| !r.is_public_server).unwrap_or(true))
-        {
-            let peer_id = peer.peer_id;
-            if peer_id < min_peer {
-                min_peer = peer_id;
-            }
-        }
-        Some(min_peer)
+        let routes = peer_mgr.list_routes().await;
+        elect_center(role, peer_mgr.my_peer_id(), my_flags, &routes)
     }
 
     async fn init_periodic_job<
@@ -94,6 +145,7 @@ impl PeerCenterBase {
         Fut: Future<Output = Result<u32, rpc_types::error::Error>> + Send + 'static,
     >(
         &self,
+        role: CenterRole,
         job_ctx: T,
         job_fn: impl Fn(
             Box<dyn PeerCenterRpc<Controller = BaseController> + Send>,
@@ -105,7 +157,11 @@ impl PeerCenterBase {
     ) {
         let my_peer_id = self.my_peer_id;
         let peer_mgr = self.peer_mgr.clone();
-        let lock = self.lock.clone();
+        let lock = match role {
+            CenterRole::Primary => self.primary_lock.clone(),
+            CenterRole::Quality => self.quality_lock.clone(),
+        };
+        let quality_snapshot = self.quality_snapshot.clone();
         self.tasks.lock().await.spawn(
             async move {
                 let ctx = Arc::new(PeridicJobCtx {
@@ -114,9 +170,20 @@ impl PeerCenterBase {
                     job_ctx,
                 });
                 loop {
-                    let Some(center_peer) = Self::select_center_peer(&peer_mgr).await else {
-                        tracing::trace!("no center peer found, sleep 1 second");
-                        crate::foundation::time::sleep(Duration::from_secs(1)).await;
+                    let Some(center_peer) = Self::select_center_peer(&peer_mgr, role).await else {
+                        let retry_after = match role {
+                            CenterRole::Primary => Duration::from_secs(1),
+                            CenterRole::Quality => {
+                                // Back to the primary map.
+                                quality_snapshot
+                                    .write()
+                                    .unwrap()
+                                    .observe_center(PeerId::default(), Instant::now());
+                                REPORT_CHECK_INTERVAL
+                            }
+                        };
+                        tracing::trace!(?role, ?retry_after, "no center peer found");
+                        crate::foundation::time::sleep(retry_after).await;
                         continue;
                     };
                     let Some(rpc_mgr) = peer_mgr.get_rpc_mgr().upgrade() else {
@@ -125,7 +192,7 @@ impl PeerCenterBase {
                     };
 
                     ctx.center_peer.store(center_peer);
-                    tracing::trace!(?center_peer, "run periodic job");
+                    tracing::trace!(?role, ?center_peer, "run periodic job");
                     let _g = lock.lock().await;
                     let stub = rpc_mgr
                         .rpc_client()
@@ -149,7 +216,7 @@ impl PeerCenterBase {
                     }
                 }
             }
-            .instrument(tracing::info_span!("periodic_job", ?my_peer_id)),
+            .instrument(tracing::info_span!("periodic_job", ?my_peer_id, ?role)),
         );
     }
 
@@ -159,7 +226,9 @@ impl PeerCenterBase {
             peer_mgr,
             my_peer_id,
             tasks: Mutex::new(JoinSet::new()),
-            lock: Arc::new(Mutex::new(())),
+            primary_lock: Arc::new(Mutex::new(())),
+            quality_lock: Arc::new(Mutex::new(())),
+            quality_snapshot: Arc::new(RwLock::new(MapSnapshot::new())),
         }
     }
 
@@ -211,46 +280,64 @@ pub struct PeerCenterInstance {
 
     client: Arc<PeerCenterBase>,
     map_snapshot: Arc<RwLock<MapSnapshot>>,
+    /// Map from the separate quality center. Its `center()` is the
+    /// zero peer id while the primary map carries quality data itself.
+    quality_snapshot: Arc<RwLock<MapSnapshot>>,
 }
 
 impl PeerCenterInstance {
     pub fn new(peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>) -> Self {
+        let client = Arc::new(PeerCenterBase::new(peer_mgr.clone()));
         PeerCenterInstance {
-            peer_mgr: peer_mgr.clone(),
-            client: Arc::new(PeerCenterBase::new(peer_mgr.clone())),
+            peer_mgr,
+            quality_snapshot: client.quality_snapshot.clone(),
+            client,
             map_snapshot: Arc::new(RwLock::new(MapSnapshot::new())),
         }
     }
 
     pub fn global_peer_map_snapshot(&self) -> GetGlobalPeerMapResponse {
+        let now = Instant::now();
         let snapshot = self.map_snapshot.read().unwrap();
+        let mut global_peer_map = snapshot.map().clone();
+        // Diagnostics show the quality fields routing actually uses; the
+        // primary center may have stripped them from the same reports.
+        let quality = self.quality_snapshot.read().unwrap();
+        if quality.is_fresh_at(now) {
+            global_peer_map.extend(quality.map().clone());
+        }
         GetGlobalPeerMapResponse {
-            global_peer_map: snapshot.map().clone(),
-            digest: Some(snapshot.effective_digest_at(Instant::now())),
+            global_peer_map,
+            digest: Some(snapshot.effective_digest_at(now)),
         }
     }
 
     pub async fn init(&self) {
         self.client.init().await.unwrap();
-        self.init_get_global_info_job().await;
-        self.init_report_peers_job().await;
+        for role in [CenterRole::Primary, CenterRole::Quality] {
+            self.init_get_global_info_job(role).await;
+            self.init_report_peers_job(role).await;
+        }
     }
 
     pub async fn stop(&self) {
         self.client.stop().await;
     }
 
-    async fn init_get_global_info_job(&self) {
+    async fn init_get_global_info_job(&self, role: CenterRole) {
         struct Ctx {
             map_snapshot: Arc<RwLock<MapSnapshot>>,
         }
 
         let ctx = Arc::new(Ctx {
-            map_snapshot: self.map_snapshot.clone(),
+            map_snapshot: match role {
+                CenterRole::Primary => self.map_snapshot.clone(),
+                CenterRole::Quality => self.quality_snapshot.clone(),
+            },
         });
 
         self.client
-            .init_periodic_job(ctx, |client, ctx| async move {
+            .init_periodic_job(role, ctx, |client, ctx| async move {
                 let center_peer = ctx.center_peer.load();
                 // Materialize clock-based expiry even while fetches
                 // keep failing, and reset the federation digest when
@@ -323,7 +410,7 @@ impl PeerCenterInstance {
             .await;
     }
 
-    async fn init_report_peers_job(&self) {
+    async fn init_report_peers_job(&self, role: CenterRole) {
         struct Ctx {
             peer_mgr: Arc<dyn PeerCenterPeerManagerTrait>,
             report_state: Mutex<ReportState>,
@@ -334,7 +421,7 @@ impl PeerCenterInstance {
         });
 
         self.client
-            .init_periodic_job(ctx, |client, ctx| async move {
+            .init_periodic_job(role, ctx, |client, ctx| async move {
                 let my_node_id = ctx.my_peer_id;
                 let center_peer = ctx.center_peer.load();
                 let peers = ctx.job_ctx.peer_mgr.list_peers().await;
@@ -396,51 +483,79 @@ impl PeerCenterInstance {
     }
 
     pub fn get_cost_calculator(&self) -> RouteCostCalculator {
-        Box::new(PeerCenterCostCalculator::new(self.map_snapshot.clone()))
+        Box::new(PeerCenterCostCalculator::new(
+            self.map_snapshot.clone(),
+            self.quality_snapshot.clone(),
+        ))
     }
 }
 
-/// Route-cost calculator over a frozen [`MapSnapshot`].
+/// Route-cost calculator over frozen [`MapSnapshot`]s.
 ///
-/// `begin_update` freezes the shared snapshot under its single read
-/// lock and captures its effective generation at that instant;
-/// `end_update` acknowledges only that generation, so a newer map or
-/// a stale transition arriving during a rebuild leaves `need_update`
-/// pending. Task 6 exposes the frozen snapshot through
-/// `RouteCostCalculatorInterface::quality_snapshot`.
+/// `begin_update` freezes the shared snapshots and captures their
+/// effective generations at that instant; `end_update` acknowledges
+/// only those generations, so a newer map or a stale transition
+/// arriving during a rebuild leaves `need_update` pending.
+///
+/// Legacy latency costs always come from the primary center's map.
+/// Quality data comes from the separate quality center's map while one
+/// is in use, otherwise from the primary map too.
 struct PeerCenterCostCalculator {
-    snapshot: Arc<RwLock<MapSnapshot>>,
-    frozen: MapSnapshot,
-    frozen_fresh: bool,
-    frozen_generation: u64,
-    acknowledged_generation: u64,
+    primary: Arc<RwLock<MapSnapshot>>,
+    quality: Arc<RwLock<MapSnapshot>>,
+    frozen: FrozenMap,
+    /// Present only while a separate quality center is in use.
+    frozen_quality: Option<FrozenMap>,
+    /// Primary and quality map generations.
+    frozen_generation: (u64, u64),
+    acknowledged_generation: (u64, u64),
+}
+
+/// One map snapshot with its freshness at capture time.
+struct FrozenMap {
+    snapshot: MapSnapshot,
+    fresh: bool,
+}
+
+impl FrozenMap {
+    fn capture(snapshot: &MapSnapshot, now: Instant) -> Self {
+        Self {
+            snapshot: snapshot.clone(),
+            fresh: snapshot.is_fresh_at(now),
+        }
+    }
 }
 
 impl PeerCenterCostCalculator {
-    fn new(snapshot: Arc<RwLock<MapSnapshot>>) -> Self {
-        let generation = snapshot.read().unwrap().generation();
+    fn new(primary: Arc<RwLock<MapSnapshot>>, quality: Arc<RwLock<MapSnapshot>>) -> Self {
+        let generation = (
+            primary.read().unwrap().generation(),
+            quality.read().unwrap().generation(),
+        );
         Self {
-            snapshot,
-            frozen: MapSnapshot::new(),
-            frozen_fresh: false,
+            primary,
+            quality,
+            frozen: FrozenMap {
+                snapshot: MapSnapshot::new(),
+                fresh: false,
+            },
+            frozen_quality: None,
             frozen_generation: generation,
-            acknowledged_generation: generation.wrapping_sub(1),
+            acknowledged_generation: (generation.0.wrapping_sub(1), generation.1),
         }
     }
 
     fn directed_cost(&self, src: PeerId, dst: PeerId) -> Option<i32> {
         self.frozen
+            .snapshot
             .map()
             .get(&src)
             .and_then(|src_peer_info| src_peer_info.direct_peers.get(&dst))
             .map(|info| info.latency_ms)
     }
 
-    /// The frozen snapshot captured by the last `begin_update`, when
-    /// it was fresh at capture time. Prepared for Task 6's
-    /// `RouteCostCalculatorInterface::quality_snapshot`.
-    fn quality_snapshot(&self) -> Option<&MapSnapshot> {
-        self.frozen_fresh.then_some(&self.frozen)
+    fn quality_source(&self) -> &FrozenMap {
+        self.frozen_quality.as_ref().unwrap_or(&self.frozen)
     }
 }
 
@@ -454,12 +569,14 @@ impl RouteCostCalculatorInterface for PeerCenterCostCalculator {
 
     fn begin_update(&mut self) -> bool {
         let now = Instant::now();
-        let snapshot = self.snapshot.read().unwrap();
-        self.frozen = snapshot.clone();
-        self.frozen_fresh = self.frozen.is_fresh_at(now);
-        self.frozen_generation = self.frozen.generation_at(now);
-        // Compare the generation captured above (under the snapshot
-        // lock) against the acknowledged one: a generation arriving
+        let primary = self.primary.read().unwrap();
+        let quality = self.quality.read().unwrap();
+        self.frozen = FrozenMap::capture(&primary, now);
+        self.frozen_quality =
+            (quality.center() != PeerId::default()).then(|| FrozenMap::capture(&quality, now));
+        self.frozen_generation = (primary.generation_at(now), quality.generation_at(now));
+        // Compare the generations captured above (under the snapshot
+        // locks) against the acknowledged ones: a generation arriving
         // after an earlier `need_update` check is still reported
         // here, because the capture itself is the consumption point.
         self.frozen_generation != self.acknowledged_generation
@@ -470,20 +587,26 @@ impl RouteCostCalculatorInterface for PeerCenterCostCalculator {
     }
 
     fn need_update(&self) -> bool {
-        // The effective generation includes clock-based expiry, so a
+        // The effective generations include clock-based expiry, so a
         // stale transition is visible even if every fetch is failing.
-        let snapshot = self.snapshot.read().unwrap();
-        snapshot.generation_at(Instant::now()) != self.acknowledged_generation
+        let now = Instant::now();
+        let current = (
+            self.primary.read().unwrap().generation_at(now),
+            self.quality.read().unwrap().generation_at(now),
+        );
+        current != self.acknowledged_generation
     }
 
     fn quality_snapshot(&self) -> Option<&MapSnapshot> {
-        self.frozen_fresh.then_some(&self.frozen)
+        let source = self.quality_source();
+        source.fresh.then_some(&source.snapshot)
     }
 
     fn quality_snapshot_status(&self) -> QualitySnapshotStatus {
-        if self.frozen_fresh {
+        let source = self.quality_source();
+        if source.fresh {
             QualitySnapshotStatus::Fresh
-        } else if self.frozen.last_success().is_some() {
+        } else if source.snapshot.last_success().is_some() {
             // A snapshot was received but was stale at capture time.
             QualitySnapshotStatus::Stale
         } else {
@@ -545,11 +668,115 @@ mod tests {
         snapshot
     }
 
+    /// Calculator without a separate quality center.
+    fn calculator(primary: Arc<RwLock<MapSnapshot>>) -> PeerCenterCostCalculator {
+        PeerCenterCostCalculator::new(primary, Arc::new(RwLock::new(MapSnapshot::new())))
+    }
+
+    #[test]
+    fn quality_center_election() {
+        use CenterRole::{Primary, Quality};
+        let flags = |quality_peer_center, is_public_server| PeerFeatureFlag {
+            quality_peer_center,
+            is_public_server,
+            ..Default::default()
+        };
+        let (old, new) = (flags(false, false), flags(true, false));
+        let (public_old, public_new) = (flags(false, true), flags(true, true));
+        let elect = |role, me: PeerId, my_flags, others: &[(PeerId, PeerFeatureFlag)]| {
+            let routes: Vec<_> = others
+                .iter()
+                .map(|&(peer_id, flags)| CoreRoute {
+                    peer_id,
+                    feature_flag: Some(flags),
+                    ..Default::default()
+                })
+                .collect();
+            elect_center(role, me, my_flags, &routes)
+        };
+
+        // Old peer 1 is everyone's primary; new peers 2 and 3 agree on
+        // 2 as their own center, and old peers never use one.
+        assert_eq!(elect(Primary, 3, new, &[(1, old), (2, new)]), Some(1));
+        assert_eq!(elect(Primary, 1, old, &[(2, new), (3, new)]), Some(1));
+        assert_eq!(elect(Quality, 3, new, &[(1, old), (2, new)]), Some(2));
+        assert_eq!(elect(Quality, 2, new, &[(1, old), (3, new)]), Some(2));
+        assert_eq!(elect(Quality, 1, old, &[(2, new), (3, new)]), None);
+
+        // A quality-capable primary already keeps the fields.
+        assert_eq!(elect(Quality, 3, new, &[(1, new), (2, old)]), None);
+        assert_eq!(elect(Quality, 1, new, &[(2, new), (3, old)]), None);
+
+        // Public servers are never elected by others, and a public
+        // server joins the center its clients picked.
+        assert_eq!(
+            elect(Quality, 4, new, &[(1, old), (2, public_new), (3, new)]),
+            Some(3)
+        );
+        assert_eq!(
+            elect(Quality, 2, public_new, &[(1, old), (3, new), (4, new)]),
+            Some(3)
+        );
+        assert_eq!(elect(Quality, 2, public_new, &[(1, old)]), None);
+        assert_eq!(elect(Primary, 2, old, &[(1, public_old)]), Some(2));
+        assert_eq!(elect(Primary, 2, new, &[]), None);
+        assert_eq!(elect(Quality, 2, new, &[]), None);
+    }
+
+    /// With a separate quality center, quality data and its freshness
+    /// come from that map while legacy costs stay on the primary, and
+    /// starting or leaving the separate center triggers a rebuild.
+    #[test]
+    fn quality_calculator_uses_separate_quality_center() {
+        let now = Instant::now();
+        let primary = calculator_with(&response(10, 42), now);
+        let quality = Arc::new(RwLock::new(MapSnapshot::new()));
+        let mut calc = PeerCenterCostCalculator::new(primary.clone(), quality.clone());
+        calc.begin_update();
+        calc.end_update();
+        assert_eq!(calc.quality_snapshot().unwrap().digest(), 42);
+
+        // Separate center chosen but nothing fetched yet: the primary
+        // map must not stand in, it may have stripped the profiles.
+        quality.write().unwrap().observe_center(9, now);
+        assert!(calc.need_update());
+        assert!(calc.begin_update());
+        calc.end_update();
+        assert!(calc.quality_snapshot().is_none());
+        assert_eq!(
+            calc.quality_snapshot_status(),
+            QualitySnapshotStatus::Missing
+        );
+        assert_eq!(calc.calculate_cost(99, 100), 10);
+
+        assert!(
+            quality
+                .write()
+                .unwrap()
+                .apply_response(9, &response(70, 77), now)
+        );
+        assert!(calc.begin_update());
+        calc.end_update();
+        assert_eq!(calc.quality_snapshot().unwrap().digest(), 77);
+        assert_eq!(calc.calculate_cost(99, 100), 10);
+
+        // The primary became quality-capable: back to a single map.
+        quality
+            .write()
+            .unwrap()
+            .observe_center(PeerId::default(), now);
+        assert!(calc.need_update());
+        assert!(calc.begin_update());
+        calc.end_update();
+        assert_eq!(calc.quality_snapshot().unwrap().digest(), 42);
+        assert!(!calc.need_update());
+    }
+
     #[test]
     fn quality_calculator_acknowledges_only_captured_generation() {
         let now = Instant::now();
         let shared = calculator_with(&response(10, 42), now);
-        let mut calc = PeerCenterCostCalculator::new(shared.clone());
+        let mut calc = calculator(shared.clone());
 
         calc.begin_update();
         let frozen = calc.quality_snapshot().expect("fresh snapshot");
@@ -575,14 +802,8 @@ mod tests {
     fn quality_calculator_clock_expiry_and_identical_recovery() {
         let past = Instant::now() - Duration::from_secs(181);
         let shared = calculator_with(&response(10, 42), past);
-        let generation = shared.read().unwrap().generation();
-        let mut calc = PeerCenterCostCalculator {
-            snapshot: shared.clone(),
-            frozen: MapSnapshot::new(),
-            frozen_fresh: false,
-            frozen_generation: generation,
-            acknowledged_generation: generation,
-        };
+        let mut calc = calculator(shared.clone());
+        calc.acknowledged_generation = calc.frozen_generation;
 
         // No fetch intervenes: need_update sees the stale transition
         // from the clock alone.
@@ -622,7 +843,7 @@ mod tests {
             assert_eq!(snap.request_digest_at(now), 0);
             assert_eq!(snap.effective_digest_at(now), 42);
         }
-        let mut calc = PeerCenterCostCalculator::new(shared.clone());
+        let mut calc = calculator(shared.clone());
         calc.begin_update();
         calc.end_update();
         assert!(!calc.need_update());
@@ -691,7 +912,7 @@ mod tests {
         use crate::peers::route::quality::QualitySnapshotStatus;
         // Never captured a received map: missing, not stale.
         let empty = Arc::new(RwLock::new(MapSnapshot::new()));
-        let mut calc = PeerCenterCostCalculator::new(empty);
+        let mut calc = calculator(empty);
         assert_eq!(
             RouteCostCalculatorInterface::quality_snapshot_status(&calc),
             QualitySnapshotStatus::Missing
@@ -706,7 +927,7 @@ mod tests {
         // Fresh capture exposes the snapshot through the trait.
         let now = Instant::now();
         let shared = calculator_with(&response(10, 42), now);
-        let mut calc = PeerCenterCostCalculator::new(shared);
+        let mut calc = calculator(shared);
         calc.begin_update();
         assert_eq!(
             RouteCostCalculatorInterface::quality_snapshot_status(&calc),
@@ -722,7 +943,7 @@ mod tests {
         // A received-but-expired snapshot is stale, distinct from missing.
         let past = Instant::now() - Duration::from_secs(181);
         let shared = calculator_with(&response(10, 42), past);
-        let mut calc = PeerCenterCostCalculator::new(shared);
+        let mut calc = calculator(shared);
         calc.begin_update();
         assert_eq!(
             RouteCostCalculatorInterface::quality_snapshot_status(&calc),

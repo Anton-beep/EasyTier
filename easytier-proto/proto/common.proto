@@ -263,6 +263,11 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  // Fork extension: the peer runs quality-first routing, so its peer
+  // center keeps quality fields that an older center would strip.
+  // Numbered far from upstream's range so that a field added there
+  // later is never misread as this one in a mixed mesh.
+  bool quality_peer_center = 1000;
 }
 
 enum SocketType {

@@ -79,7 +79,8 @@ use super::{
     RouteCostCalculator, RouteCostCalculatorInterface, RouteInterfaceBox,
     graph_algo::dijkstra_with_first_hop,
     quality::{
-        QualityEdge, QualityMode, QualityPathCost, evaluate_quality_mode, quality_edge_observation,
+        QualityDomain, QualityEdge, QualityMode, QualityPathCost, evaluate_quality_domain,
+        quality_edge_observation,
     },
     route_peer_wire::{
         self, RawRoutePeerInfo, extract_route_peer_infos, patch_credential_route_peer_info,
@@ -376,7 +377,7 @@ impl OspfRouteTable {
     /// Sources of actual eligible OSPF edges (non-suppressed, with a
     /// node-present destination), plus nothing from the peer center.
     /// Suppressed peers, leaves and dangling rows never contribute a
-    /// source, so they cannot block quality activation.
+    /// source, so they neither relay nor block quality activation.
     fn eligible_quality_source_ids(
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
@@ -408,7 +409,9 @@ impl OspfRouteTable {
     }
 
     /// Quality-weighted graph with the same node/edge eligibility as
-    /// the legacy graph; topology comes only from the OSPF snapshot,
+    /// the legacy graph, minus every edge leaving a peer outside
+    /// `capable`: legacy peers stay reachable as destinations but can
+    /// never be transit. Topology comes only from the OSPF snapshot,
     /// edge weights only from the frozen quality snapshot.
     fn build_quality_peer_graph(
         my_peer_id: PeerId,
@@ -416,6 +419,7 @@ impl OspfRouteTable {
         lookup: &OspfRouteSnapshotLookup<'_>,
         map_snapshot: &crate::peers::peer_center::quality_updates::MapSnapshot,
         profile: QualityProfile,
+        capable: &BTreeSet<PeerId>,
     ) -> (Graph<PeerId, QualityEdge, Directed>, NodeIndex) {
         let mut graph: Graph<PeerId, QualityEdge, Directed> = Graph::new();
         let mut start_node_idx = None;
@@ -441,6 +445,9 @@ impl OspfRouteTable {
             if src != my_peer_id && snapshot.suppressed_peer_ids.contains(&src) {
                 continue;
             }
+            if !capable.contains(&src) {
+                continue;
+            }
             let avoid_relay = lookup.get_avoid_relay_data(src);
             for dst in &conn.connected_peers {
                 let Some(dst_idx) = peer_id_to_node_index.get(dst) else {
@@ -463,12 +470,38 @@ impl OspfRouteTable {
         (graph, start_node_idx)
     }
 
+    /// Fewest avoided relays on any path to each peer, legacy transit
+    /// included.
+    fn min_avoid_counts(
+        graph: &PeerGraph,
+        start_node: NodeIndex,
+        lookup: &OspfRouteSnapshotLookup<'_>,
+    ) -> HashMap<PeerId, u64> {
+        dijkstra(graph, start_node, None, |e| {
+            u64::from(lookup.get_avoid_relay_data(graph[e.source()]))
+        })
+        .into_iter()
+        .map(|(node, count)| (graph[node], count))
+        .collect()
+    }
+
+    /// Installs a quality entry for every reachable destination, except
+    /// those where `min_avoid_counts` shows a path crossing fewer
+    /// avoided relays: relay avoidance outranks quality, so they are
+    /// left to the legacy fallback.
+    ///
+    /// Both exclusions are closed under taking the next hop: if a
+    /// destination has a quality entry here, the next hop has one for
+    /// it too, with a strictly lower remaining cost. A packet that
+    /// reaches a quality path therefore never returns to legacy
+    /// routing, and until then every peer follows the same strictly
+    /// decreasing legacy latency cost, so mixing the two cannot loop.
     fn gen_next_hop_map_with_quality(
         &self,
         graph: &Graph<PeerId, QualityEdge, Directed>,
         start_node: &NodeIndex,
         version: Version,
-        quality_mode: QualityMode,
+        min_avoid_counts: &HashMap<PeerId, u64>,
     ) {
         if graph.node_weight(*start_node).is_none() {
             tracing::warn!(
@@ -521,6 +554,14 @@ impl OspfRouteTable {
             QualityPathCost::for_edge(e.weight(), e.source() == start)
         });
         for (dst, (next_hop, path_len)) in next_hops.iter() {
+            let dst_peer_id = *graph.node_weight(*dst).unwrap();
+            let cost = costs.get(dst).copied().unwrap_or_default();
+            if min_avoid_counts
+                .get(&dst_peer_id)
+                .is_some_and(|min| cost.avoid_count > *min)
+            {
+                continue;
+            }
             // Carry RTT and estimate status along the winning path;
             // neither participates in score or tie-breaking.
             let (mut rtt_ms, mut estimated_rtt) = (0u64, false);
@@ -544,21 +585,26 @@ impl OspfRouteTable {
                 path_latency: rtt_ms.min(i32::MAX as u64) as i32,
                 path_len: *path_len,
                 version,
-                quality_score: Some(costs.get(dst).map(|c| c.points).unwrap_or(0)),
+                quality_score: Some(cost.points),
                 estimated_rtt,
-                quality_mode,
+                quality_mode: QualityMode::Active,
             };
-            let dst_peer_id = *graph.node_weight(*dst).unwrap();
-            self.next_hop_map
-                .entry(dst_peer_id)
-                .and_modify(|x| {
-                    if x.version < version {
-                        *x = info;
-                    }
-                })
-                .or_insert(info);
+            self.install_next_hop(dst_peer_id, info);
         }
         self.next_hop_map_version.set_if_larger(version);
+    }
+
+    /// Installs an entry unless one of the same or a newer version is
+    /// already present.
+    fn install_next_hop(&self, dst_peer_id: PeerId, info: OspfNextHopInfo) {
+        self.next_hop_map
+            .entry(dst_peer_id)
+            .and_modify(|x| {
+                if x.version < info.version {
+                    *x = info;
+                }
+            })
+            .or_insert(info);
     }
 
     pub fn clean_expired_route_info(&self) {
@@ -639,16 +685,20 @@ impl OspfRouteTable {
             &subgraph,
             &start_node_idx.unwrap(),
             version,
-            QualityMode::Disabled,
+            &QualityDomain::inactive(QualityMode::Disabled),
         );
     }
 
+    /// Legacy latency routing for every destination without an entry at
+    /// `version` yet. In an active quality domain those are the ones
+    /// that need a legacy relay, and each reports the first such relay
+    /// on its path as the blocking peer.
     fn gen_next_hop_map_with_least_cost(
         &self,
         graph: &PeerGraph,
         start_node: &NodeIndex,
         version: Version,
-        quality_mode: QualityMode,
+        domain: &QualityDomain,
     ) {
         if graph.node_weight(*start_node).is_none() {
             tracing::warn!(
@@ -658,9 +708,28 @@ impl OspfRouteTable {
             );
             return;
         }
-        let (costs, next_hops, _) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
+        let (costs, next_hops, predecessors) =
+            dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
 
         for (dst, (next_hop, path_len)) in next_hops.iter() {
+            let quality_mode = if domain.mode.is_active() {
+                let mut relays = Vec::new();
+                let mut cur = *dst;
+                while let Some(Some(pred)) = predecessors.get(&cur) {
+                    relays.push(graph[*pred]);
+                    cur = *pred;
+                }
+                relays
+                    .iter()
+                    .rev()
+                    .find(|relay| domain.legacy.contains(relay))
+                    .or(domain.legacy.first())
+                    .map_or(domain.mode, |relay| QualityMode::MissingProfile {
+                        blocking_peer_id: *relay,
+                    })
+            } else {
+                domain.mode
+            };
             let info = OspfNextHopInfo {
                 next_hop_peer_id: *graph.node_weight(*next_hop).unwrap(),
                 path_latency: (*costs.get(dst).unwrap() % AVOID_RELAY_COST) as i32,
@@ -670,15 +739,7 @@ impl OspfRouteTable {
                 estimated_rtt: false,
                 quality_mode,
             };
-            let dst_peer_id = *graph.node_weight(*dst).unwrap();
-            self.next_hop_map
-                .entry(dst_peer_id)
-                .and_modify(|x| {
-                    if x.version < version {
-                        *x = info;
-                    }
-                })
-                .or_insert(info);
+            self.install_next_hop(*graph.node_weight(*dst).unwrap(), info);
         }
 
         self.next_hop_map_version.set_if_larger(version);
@@ -696,11 +757,11 @@ impl OspfRouteTable {
         self.sync_suppressed_peer_ids(snapshot);
         let lookup = snapshot.lookup();
 
-        // Quality mode is evaluated once per weighted rebuild from the
-        // calculator's frozen snapshot; the least-hop table stays
+        // The quality domain is evaluated once per weighted rebuild from
+        // the calculator's frozen snapshot; the least-hop table stays
         // independent. Fallback reuses the legacy latency graph below.
-        let quality_mode = if matches!(policy, NextHopPolicy::LeastCost) {
-            evaluate_quality_mode(
+        let domain = if matches!(policy, NextHopPolicy::LeastCost) {
+            evaluate_quality_domain(
                 local_quality_profile,
                 cost_calc.quality_snapshot(),
                 cost_calc.quality_snapshot_status(),
@@ -708,9 +769,9 @@ impl OspfRouteTable {
                 &Self::eligible_quality_source_ids(my_peer_id, snapshot),
             )
         } else {
-            QualityMode::Disabled
+            QualityDomain::inactive(QualityMode::Disabled)
         };
-        *self.quality_mode.write() = quality_mode;
+        *self.quality_mode.write() = domain.mode;
 
         let local_proxy_cidrs = lookup
             .peer_info(my_peer_id)
@@ -742,7 +803,7 @@ impl OspfRouteTable {
 
         if matches!(policy, NextHopPolicy::LeastHop) {
             self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
-        } else if quality_mode.is_active() {
+        } else if domain.mode.is_active() {
             let profile = local_quality_profile.unwrap();
             let map_snapshot = cost_calc.quality_snapshot().unwrap();
             let (quality_graph, quality_start) = Self::build_quality_peer_graph(
@@ -751,17 +812,28 @@ impl OspfRouteTable {
                 &lookup,
                 map_snapshot,
                 profile,
+                &domain.capable,
             );
+            // Without legacy relays the quality graph is the full
+            // topology: nothing to compare against or fall back to.
+            let min_avoid_counts = if domain.legacy.is_empty() {
+                HashMap::new()
+            } else {
+                Self::min_avoid_counts(&graph, start_node, &lookup)
+            };
             if quality_start != NodeIndex::end() {
                 self.gen_next_hop_map_with_quality(
                     &quality_graph,
                     &quality_start,
                     version,
-                    quality_mode,
+                    &min_avoid_counts,
                 );
             }
+            if !domain.legacy.is_empty() {
+                self.gen_next_hop_map_with_least_cost(&graph, &start_node, version, &domain);
+            }
         } else {
-            self.gen_next_hop_map_with_least_cost(&graph, &start_node, version, quality_mode);
+            self.gen_next_hop_map_with_least_cost(&graph, &start_node, version, &domain);
         };
 
         let mut new_cidr_prefix_trie = PrefixMap::new();
@@ -7406,7 +7478,8 @@ mod tests {
         assert_eq!(t.quality_mode(), QualityMode::StaleMap);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 3);
 
-        // Stripped profile on B (lowest blocking also beats C mismatch).
+        // B has no profile and is only excluded from transit; C
+        // publishes a different profile and still blocks the domain.
         let mut stripped = triangle_rows(1000);
         stripped[1].1.quality_profile = None;
         stripped[2].1.quality_profile = Some(wire_profile(3));
@@ -7414,8 +7487,8 @@ mod tests {
         let t = build_weighted(1, &ospf, &calc, local);
         assert_eq!(
             t.quality_mode(),
-            QualityMode::MissingProfile {
-                blocking_peer_id: 2
+            QualityMode::MismatchedProfile {
+                blocking_peer_id: 3
             }
         );
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 3);
@@ -7531,6 +7604,232 @@ mod tests {
         assert_eq!(t.quality_mode(), QualityMode::Active);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 2);
         assert!(t.get_next_hop(99).is_none());
+    }
+
+    #[test]
+    fn quality_mixed_rollout_transit() {
+        use crate::proto::common::{RouteQualityFallbackReason, RouteQualityPolicy};
+        let local = Some(quality_local_profile());
+        let ospf = triangle_ospf(1);
+
+        // Legacy destination C behind the lossy direct edge: B is
+        // capable, so the loss-aware relay path ends at C.
+        let mut rows = triangle_rows(1000);
+        rows[2].1.quality_profile = None;
+        let t = build_weighted(1, &ospf, &StubQualityCalculator::fresh(&rows), local);
+        assert_eq!(t.quality_mode(), QualityMode::Active);
+        let hop = t.get_next_hop(3).unwrap();
+        assert_eq!(
+            (hop.next_hop_peer_id, hop.quality_score, hop.quality_mode),
+            (2, Some(50), QualityMode::Active)
+        );
+
+        // Legacy B is never transit, whether its profile or its whole
+        // row is missing: the direct edge is the only quality path.
+        let mut stripped = triangle_rows(1000);
+        stripped[1].1.quality_profile = None;
+        let absent: Vec<_> = triangle_rows(1000)
+            .into_iter()
+            .filter(|(peer_id, _)| *peer_id != 2)
+            .collect();
+        for rows in [stripped, absent] {
+            let t = build_weighted(1, &ospf, &StubQualityCalculator::fresh(&rows), local);
+            let hop = t.get_next_hop(3).unwrap();
+            assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(215)));
+            let hop = t.get_next_hop(2).unwrap();
+            assert_eq!((hop.next_hop_peer_id, hop.quality_score), (2, Some(25)));
+        }
+
+        // C only reachable through legacy B: that destination alone
+        // falls back, names B, and stays reachable.
+        let line = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3)],
+            conn_map: vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let mut rows = triangle_rows(0);
+        rows[1].1.quality_profile = None;
+        let calc = StubQualityCalculator::fresh(&rows);
+        let t = build_weighted(1, &line, &calc, local);
+        assert_eq!(t.get_next_hop(2).unwrap().quality_score, Some(25));
+        let hop = t.get_next_hop(3).unwrap();
+        assert_eq!(
+            (hop.next_hop_peer_id, hop.path_latency, hop.quality_score),
+            (2, 40, None)
+        );
+        let blocked = QualityMode::MissingProfile {
+            blocking_peer_id: 2,
+        };
+        assert_eq!(hop.quality_mode, blocked);
+        let least_hop = OspfRouteTable::new();
+        least_hop.build_from_snapshot(1, &line, NextHopPolicy::LeastHop, &calc, local);
+        let quality = least_hop
+            .list_routes(1, &t, false)
+            .into_iter()
+            .find(|route| route.peer_id == 3)
+            .and_then(|route| route.route_quality)
+            .unwrap();
+        assert_eq!(quality.policy, RouteQualityPolicy::LatencyFirst as i32);
+        assert_eq!(
+            (quality.fallback_reason, quality.blocking_peer_id),
+            (RouteQualityFallbackReason::MissingProfile as i32, Some(2))
+        );
+
+        // Relay avoidance outranks quality: capable relay 2 avoids
+        // relaying, legacy relay 3 does not, so 4 is reached through 3.
+        let edge = |peer_id| (peer_id, 10, Some(10), Some(0));
+        let rows = vec![
+            (1, quality_row(Some(wire_profile(2)), &[edge(2), edge(3)])),
+            (2, quality_row(Some(wire_profile(2)), &[edge(1), edge(4)])),
+            (3, quality_row(None, &[edge(1), edge(4)])),
+            (4, quality_row(Some(wire_profile(2)), &[edge(2), edge(3)])),
+        ];
+        let diamond = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer_avoid(2), peer(3), peer(4)],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [1, 4]),
+                connected(3, [1, 4]),
+                connected(4, [2, 3]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let t = build_weighted(1, &diamond, &StubQualityCalculator::fresh(&rows), local);
+        let hop = t.get_next_hop(4).unwrap();
+        assert_eq!(
+            (hop.next_hop_peer_id, hop.quality_mode),
+            (
+                3,
+                QualityMode::MissingProfile {
+                    blocking_peer_id: 3
+                }
+            )
+        );
+    }
+
+    /// Follows every weighted route through random mixed meshes, each
+    /// peer deciding from its own table: every reachable destination is
+    /// reached without a repeat visit, and once a packet is on a quality
+    /// path it stays on capable relays with a strictly falling score.
+    #[test]
+    fn quality_mixed_mesh_never_loops() {
+        const PEERS: PeerId = 8;
+        // Deterministic LCG, so a failure is reproducible by its seed.
+        let mut state = 0x5eed_u64;
+        let mut below = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % bound
+        };
+        let (mut quality_relays, mut legacy_relays, mut quality_after_legacy) = (0, 0, 0);
+        for mesh in 0..400 {
+            let capable: Vec<bool> = (0..PEERS).map(|_| below(100) < 60).collect();
+            let is_capable = |peer_id: PeerId| capable[peer_id as usize - 1];
+            let mut samples: BTreeMap<PeerId, Vec<_>> =
+                (1..=PEERS).map(|peer_id| (peer_id, Vec::new())).collect();
+            for a in 1..=PEERS {
+                for b in a + 1..=PEERS {
+                    if below(100) >= 35 {
+                        continue;
+                    }
+                    for (src, dst) in [(a, b), (b, a)] {
+                        let rtt = 1 + below(100) as i32;
+                        let loss = [0, 0, 300, 1000][below(4) as usize];
+                        let quality = is_capable(src).then_some((rtt, loss));
+                        samples.get_mut(&src).unwrap().push((
+                            dst,
+                            rtt,
+                            quality.map(|sample| sample.0),
+                            quality.map(|sample| sample.1),
+                        ));
+                    }
+                }
+            }
+            let ospf = OspfRouteSnapshot {
+                peer_infos: (1..=PEERS)
+                    .map(|peer_id| {
+                        if below(100) < 25 {
+                            peer_avoid(peer_id)
+                        } else {
+                            peer(peer_id)
+                        }
+                    })
+                    .collect(),
+                conn_map: samples
+                    .iter()
+                    .map(|(src, edges)| connected(*src, edges.iter().map(|edge| edge.0)))
+                    .collect(),
+                suppressed_peer_ids: BTreeSet::new(),
+                version: 1,
+            };
+            let rows: Vec<_> = samples
+                .iter()
+                .map(|(src, edges)| {
+                    let profile = is_capable(*src).then(|| wire_profile(2));
+                    (*src, quality_row(profile, edges))
+                })
+                .collect();
+            let calc = StubQualityCalculator::fresh(&rows);
+            let tables: Vec<_> = (1..=PEERS)
+                .map(|me| {
+                    let local = is_capable(me).then(quality_local_profile);
+                    build_weighted(me, &ospf, &calc, local)
+                })
+                .collect();
+            let table = |peer_id: PeerId| &tables[peer_id as usize - 1];
+
+            for src in 1..=PEERS {
+                // Topology reachability, independent of any route table.
+                let mut reachable = BTreeSet::from([src]);
+                let mut queue = vec![src];
+                while let Some(at) = queue.pop() {
+                    for edge in &samples[&at] {
+                        if reachable.insert(edge.0) {
+                            queue.push(edge.0);
+                        }
+                    }
+                }
+                for dst in (1..=PEERS).filter(|dst| *dst != src) {
+                    assert_eq!(
+                        table(src).get_next_hop(dst).is_some(),
+                        reachable.contains(&dst),
+                        "mesh {mesh}: {src} -> {dst} reachability"
+                    );
+                    if !reachable.contains(&dst) {
+                        continue;
+                    }
+                    let (mut at, mut visited) = (src, BTreeSet::new());
+                    let (mut score, mut used_legacy) = (None, false);
+                    while at != dst {
+                        assert!(
+                            visited.insert(at),
+                            "mesh {mesh}: {src} -> {dst} loops at {at}"
+                        );
+                        let hop = table(at).get_next_hop(dst).unwrap();
+                        if let Some(previous) = score {
+                            assert!(
+                                is_capable(at) && hop.quality_score.is_some_and(|s| s < previous),
+                                "mesh {mesh}: {src} -> {dst} leaves its quality path at {at}"
+                            );
+                            quality_relays += 1;
+                        } else if at != src {
+                            legacy_relays += 1;
+                        }
+                        if score.is_none() && hop.quality_score.is_some() && used_legacy {
+                            quality_after_legacy += 1;
+                        }
+                        used_legacy |= hop.quality_score.is_none();
+                        score = hop.quality_score;
+                        at = hop.next_hop_peer_id;
+                    }
+                }
+            }
+        }
+        // The generator must keep covering all three transit kinds.
+        assert!(quality_relays > 1000 && legacy_relays > 1000 && quality_after_legacy > 100);
     }
 
     #[test]
@@ -7723,7 +8022,7 @@ mod tests {
                 }
             }
             let table = OspfRouteTable::new();
-            table.gen_next_hop_map_with_quality(&graph, &index[&1], 1, QualityMode::Active);
+            table.gen_next_hop_map_with_quality(&graph, &index[&1], 1, &HashMap::new());
             table.get_next_hop(5).unwrap()
         };
         let forward = build(false);

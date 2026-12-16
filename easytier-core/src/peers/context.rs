@@ -839,6 +839,7 @@ impl PeerContext for CorePeerContext {
         flags.avoid_relay_data = snapshot.flags.disable_relay_data
             || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
+        flags.quality_peer_center = snapshot.flags.quality_first;
         flags
     }
 

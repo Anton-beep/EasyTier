@@ -29,7 +29,9 @@ pub enum QualitySnapshotStatus {
     Fresh,
 }
 
-/// Effective quality-routing mode for one weighted rebuild.
+/// Effective quality-routing mode for one weighted rebuild, or for one
+/// destination: in an active domain, a destination reachable only
+/// through a legacy relay reports `MissingProfile` naming that relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QualityMode {
     Disabled,
@@ -56,59 +58,92 @@ impl QualityMode {
     }
 }
 
-/// Domain agreement for one frozen snapshot: quality weights are active
-/// only when every eligible source peer plus the local peer has a
-/// current matching profile in the shared map. The check is uniform
-/// over the sorted source set plus self, compared against the resolved
-/// local profile, so an absent or stripped local row blocks exactly
-/// like any other contributor; otherwise two nodes sharing this
-/// snapshot could choose different policies. The lowest blocking peer
-/// id is reported deterministically.
-pub(crate) fn evaluate_quality_mode(
+/// Quality-capable transit subgraph for one frozen snapshot.
+///
+/// A quality path may transit only `capable` peers: those whose row in
+/// the shared map carries a profile equal to the local one. Legacy
+/// peers (no row or no profile) can still terminate a quality path,
+/// because the last hop is measured by the capable peer before them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct QualityDomain {
+    pub mode: QualityMode,
+    /// Peers whose outgoing edges belong to the quality graph. Always
+    /// contains the local peer when `mode` is active, empty otherwise.
+    pub capable: BTreeSet<PeerId>,
+    /// Topology sources without a profile: destinations only, never
+    /// transit for a quality path. Empty unless `mode` is active.
+    pub legacy: BTreeSet<PeerId>,
+}
+
+impl QualityDomain {
+    pub(crate) fn inactive(mode: QualityMode) -> Self {
+        Self {
+            mode,
+            capable: BTreeSet::new(),
+            legacy: BTreeSet::new(),
+        }
+    }
+}
+
+/// Classifies every topology source of one frozen snapshot.
+///
+/// A source without a profile runs legacy code (or has quality routing
+/// off) and is only excluded from transit. A source that does publish a
+/// profile acts as a quality relay under its own weights, so one that
+/// is unsupported or differs from the local profile still disables the
+/// whole domain, as does an absent or stripped local row: peers sharing
+/// this snapshot would otherwise not agree on who relays. The lowest
+/// blocking peer id is reported deterministically.
+pub(crate) fn evaluate_quality_domain(
     local_profile: Option<QualityProfile>,
     snapshot: Option<&MapSnapshot>,
     snapshot_status: QualitySnapshotStatus,
     my_peer_id: PeerId,
-    eligible_source_ids: &BTreeSet<PeerId>,
-) -> QualityMode {
+    source_ids: &BTreeSet<PeerId>,
+) -> QualityDomain {
     let Some(local_profile) = local_profile else {
-        return QualityMode::Disabled;
+        return QualityDomain::inactive(QualityMode::Disabled);
     };
     let Some(snapshot) = snapshot else {
-        return match snapshot_status {
+        return QualityDomain::inactive(match snapshot_status {
             QualitySnapshotStatus::Stale => QualityMode::StaleMap,
             _ => QualityMode::MissingMap,
-        };
+        });
     };
-    let mut sources = eligible_source_ids.clone();
+    let mut sources = source_ids.clone();
     sources.insert(my_peer_id);
+    let (mut capable, mut legacy) = (BTreeSet::new(), BTreeSet::new());
     for src in sources {
-        let row = snapshot.map().get(&src);
-        let Some(row) = row else {
-            return QualityMode::MissingProfile {
+        let wire = snapshot
+            .map()
+            .get(&src)
+            .and_then(|row| row.quality_profile.as_ref());
+        let blocking = match wire.map(QualityProfile::from_wire_profile) {
+            None if src == my_peer_id => QualityMode::MissingProfile {
                 blocking_peer_id: src,
-            };
-        };
-        let Some(wire) = row.quality_profile.as_ref() else {
-            return QualityMode::MissingProfile {
-                blocking_peer_id: src,
-            };
-        };
-        match QualityProfile::from_wire_profile(wire) {
+            },
             None => {
-                return QualityMode::UnsupportedProfile {
-                    blocking_peer_id: src,
-                };
+                legacy.insert(src);
+                continue;
             }
-            Some(profile) if profile != local_profile => {
-                return QualityMode::MismatchedProfile {
-                    blocking_peer_id: src,
-                };
+            Some(None) => QualityMode::UnsupportedProfile {
+                blocking_peer_id: src,
+            },
+            Some(Some(profile)) if profile != local_profile => QualityMode::MismatchedProfile {
+                blocking_peer_id: src,
+            },
+            Some(Some(_)) => {
+                capable.insert(src);
+                continue;
             }
-            Some(_) => {}
-        }
+        };
+        return QualityDomain::inactive(blocking);
     }
-    QualityMode::Active
+    QualityDomain {
+        mode: QualityMode::Active,
+        capable,
+        legacy,
+    }
 }
 
 /// One directed edge's quality observation: points to charge, the RTT

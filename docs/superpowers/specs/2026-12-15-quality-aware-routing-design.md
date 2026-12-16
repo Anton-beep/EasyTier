@@ -37,7 +37,7 @@ quality_hop_penalty = 5
 - When enabled, quality-first takes precedence over `latency_first` for traffic that can use weighted forwarding. If quality routing is unavailable, use latency-first, even if `latency_first` was not set. Disabling quality-first restores the configured legacy policy.
 - `p2p_only` takes precedence: no new relay paths. Local ranking of parallel direct connections can still use quality. Preserve all existing relay restrictions, including avoidance, suppression and credential checks.
 - Weight is an integer from 1 to 100; hop penalty is an integer from 0 to 1,000. Reject invalid settings rather than wrapping. Zero hop penalty gives the pure quadratic approach. Use the existing flag schema and config round-trip paths; no new GUI controls are required.
-- Configure the same profile on forwarding peers in a routing domain. Expose whether quality routing is active or falling back, and why. A partial rollout must not silently mix incompatible edge weights.
+- Configure the same profile on all quality-first peers in a routing domain. Peers without quality-first can stay in the network as endpoints. Expose whether quality routing is active or falling back, and why. A partial rollout must not silently mix incompatible edge weights.
 
 ## Scoring and measurement
 
@@ -91,7 +91,25 @@ Extend `easytier-proto/proto/peer_rpc.proto` additively. Keep `DirectConnectedPe
 
 Use the existing weighted forwarding path rather than allocating another packet flag. `packet/mod.rs` already uses all flag bits and the reserved byte carries liveness tokens. The existing latency-first bit requests weighted forwarding; it is not a per-packet choice between two different weighted metrics.
 
-**Domain agreement:** For a given topology and peer-center snapshot, enable quality weights only if every peer contributing outgoing edges to the routing graph has a current matching profile, including the local peer. A missing, unsupported or mismatched profile, an older center stripping fields, or an unavailable map selects legacy latency weights for the entire weighted table. A peer with no outgoing edges does not block activation. Report the blocking peer or stale-map reason. This conservative rule may keep networks with legacy relays in fallback; upgrade participants before enabling. Local connection ranking can still run when routing falls back.
+**Quality-capable transit subgraph:** Quality routing runs in a partially upgraded network. For a given topology and quality map, classify every peer contributing outgoing edges:
+
+| Peer's published profile | Role |
+| --- | --- |
+| Equal to the local profile | Capable: may relay quality traffic. |
+| None, or no row at all (old version, or quality-first off) | Legacy: may be the destination of a quality path, never transit. |
+| Unsupported version, or different weight or hop penalty | Blocks: the whole weighted table uses legacy latency. Align the settings. |
+
+The local peer must itself have a current matching row, otherwise the whole table falls back; this also covers a missing or stale map. The quality graph contains only edges leaving capable peers. The last hop to a legacy peer is measured by the capable peer before it, so new-to-old paths are loss-aware end to end.
+
+Two kinds of destination keep legacy latency routing while the rest of the table uses quality: those reachable only through a legacy relay, and those where every quality path crosses more avoided relays than some legacy path (avoidance outranks quality). Each reports `missing-profile` with the first legacy relay on its path as the blocking peer.
+
+**Loop freedom in a mixed network:** Under a common snapshot, if a peer has a quality path to a destination, so does its next hop, with a strictly lower remaining cost; both exclusions above preserve this. A packet that reaches a quality path therefore stays on one until delivery. Before that, all peers, old and new, follow the same strictly decreasing legacy latency cost.
+
+**Trade-offs:** A quality path wins even if a legacy relay offers a faster route, because deviating per destination would break the argument above. A new peer whose neighbors are all old therefore uses its direct links, however slow or lossy. Upgrade well-connected relays first.
+
+**Old-origin traffic:** It is not rewritten. Old peers choose their own first hop by legacy policy. A packet they mark latency-first uses the quality table once it reaches a capable peer; an unmarked one stays least-hop throughout.
+
+**Peer center:** The elected center is the lowest peer id, which may be an old peer that strips quality fields. Quality-first peers advertise `quality_peer_center` in their feature flags, which old peers relay unchanged. When the elected center does not advertise it, quality-first peers additionally report to and fetch from the lowest-id peer that does. Legacy latency still comes from the common center, so fallback costs stay identical on old and new peers. No extra center is used once the elected one is capable, or with quality-first off.
 
 **Edge lookup:** Use the source's directed quality sample. If that entry exists but loss is unknown, apply no loss penalty; never borrow just the reverse loss. If the forward entry is absent, use the complete reverse sample when available. Without a usable quality RTT, use a provisional 500 ms plus the hop charge, not a fabricated healthy 1 ms sample. Do not create edges from peer-center data. Eligibility comes solely from the existing OSPF topology.
 
@@ -109,6 +127,6 @@ Use the existing weighted forwarding path rather than allocating another packet 
 - **Remote bottleneck:** In a diamond topology change only the remote second edge's loss. Verify digest, fetch, route rebuild and delivered next hop change without a peer membership or RTT change. Reverse asymmetry must not corrupt a known forward observation.
 - **Parallel tunnels:** Verify selection and reporting use the same connection. A single better evaluation must not switch the default; sustained improvement must. Check active bindings, new flows, closure and startup with no measured RTT.
 - **Stability and timing:** With controlled time, exercise alternating small changes, coalescing, RPC failure/retry, unchanged digests, stale-map fallback and recovery. Confirm no extra quality reports or probe increases with the feature off.
-- **Interoperability and safety:** Exercise an old center, absent fields, mixed profiles, matching profiles after rollout, `p2p_only`, avoided and suppressed relays, direct fallback, existing forwarding limits, and unchanged liveness tokens. Verify consistent next hops after convergence and truthful latency/score diagnostics.
+- **Interoperability and safety:** Exercise an old center, legacy destinations and relays, randomized mixed meshes without loops, absent fields, mixed profiles, matching profiles after rollout, `p2p_only`, avoided and suppressed relays, direct fallback, existing forwarding limits, and unchanged liveness tokens. Verify consistent next hops after convergence and truthful latency/score diagnostics.
 
 Before changing defaults, compare controlled loss and recovery runs against legacy latency-first using delivered traffic, path changes, probe overhead and convergence time. The coefficients and thresholds above are starting values, not measured optima.

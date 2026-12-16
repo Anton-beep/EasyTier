@@ -205,6 +205,10 @@ impl PeerCenterPeerManagerTrait for PeerMapWithPeerRpcManager {
     async fn list_routes(&self) -> Vec<CoreRoute> {
         self.peer_map.list_route_infos().await
     }
+
+    fn feature_flags(&self) -> crate::proto::common::PeerFeatureFlag {
+        self.peer_map.feature_flags()
+    }
 }
 
 #[derive(Clone, Debug, Default)]

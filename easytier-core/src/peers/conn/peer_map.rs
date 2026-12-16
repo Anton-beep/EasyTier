@@ -425,6 +425,10 @@ impl PeerMap {
     pub fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
     }
+
+    pub(crate) fn feature_flags(&self) -> crate::proto::common::PeerFeatureFlag {
+        self.context.feature_flags()
+    }
 }
 
 impl Drop for PeerMap {

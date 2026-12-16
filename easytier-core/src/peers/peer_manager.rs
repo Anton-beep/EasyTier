@@ -1976,6 +1976,10 @@ impl PeerCenterPeerManagerTrait for PeerManagerCore {
     async fn list_routes(&self) -> Vec<CoreRoute> {
         self.get_route().list_routes().await
     }
+
+    fn feature_flags(&self) -> PeerFeatureFlag {
+        self.context.feature_flags()
+    }
 }
 
 pub(crate) async fn close_peer_conn(

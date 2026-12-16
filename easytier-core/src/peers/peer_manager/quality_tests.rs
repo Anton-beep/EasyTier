@@ -57,6 +57,7 @@ struct PeerSpec {
     seed: u8,
     ip: Ipv4Addr,
     quality_first: bool,
+    quality_loss_weight: u32,
     latency_first: bool,
     p2p_only: bool,
     avoid_relay_data: bool,
@@ -68,6 +69,7 @@ fn spec(seed: u8, ip: Ipv4Addr) -> PeerSpec {
         seed,
         ip,
         quality_first: true,
+        quality_loss_weight: 2,
         latency_first: false,
         p2p_only: false,
         avoid_relay_data: false,
@@ -184,7 +186,7 @@ async fn build_mesh(network_name: &str, specs: &[PeerSpec], edges: &[(usize, usi
         // Explicit valid quality triple on the snapshot (never the
         // protobuf-zero defaults) for every mesh peer.
         config.snapshot.flags.quality_first = peer_spec.quality_first;
-        config.snapshot.flags.quality_loss_weight = 2;
+        config.snapshot.flags.quality_loss_weight = peer_spec.quality_loss_weight;
         config.snapshot.flags.quality_hop_penalty = 5;
         config.snapshot.flags.latency_first = peer_spec.latency_first;
         config.snapshot.flags.p2p_only = peer_spec.p2p_only;
@@ -731,19 +733,16 @@ async fn quality_delivery_triangle() {
     apply_map_and_rebuild(&mesh, &lossy, Instant::now()).await;
     wait_weighted_next_hop(&mesh, 0, 2, 1, "recovered-from-stale triangle").await;
 
-    // Missing contributor: a fresh center that never received B's
-    // row must fall back to latency-first for the whole domain, and
-    // reporting B's matching profile restores quality routing.
+    // Missing contributor: with a fresh center that never received
+    // B's row, B counts as a legacy peer and must not relay, so the
+    // lossy direct edge is the only quality path. Reporting B's
+    // matching profile makes it a relay again.
     let partial_server = PeerCenterServer::new();
     publish_fetch_apply(&mesh, &partial_server, &[1]).await;
     wait_weighted_next_hop(&mesh, 0, 2, 2, "missing-contributor triangle").await;
     let quality = route_quality(&mesh, 0, 2).await.expect("quality route");
-    assert_eq!(quality.policy, RouteQualityPolicy::LatencyFirst as i32);
-    assert_eq!(
-        quality.fallback_reason,
-        RouteQualityFallbackReason::MissingProfile as i32
-    );
-    assert_eq!(quality.blocking_peer_id, Some(mesh.peer_id(1)));
+    assert_eq!(quality.policy, RouteQualityPolicy::Quality as i32);
+    assert_eq!(quality.score, Some(215));
 
     publish_fetch_apply(&mesh, &partial_server, &[]).await;
     wait_weighted_next_hop(&mesh, 0, 2, 1, "profile-restored triangle").await;
@@ -948,13 +947,13 @@ async fn quality_delivery_diamond() {
 
 #[tokio::test]
 async fn quality_delivery_fallback_slow_direct_selects_fast_relay() {
-    // Contributor C has no quality profile (mixed rollout): the whole
-    // weighted domain falls back to latency-first, never least-hop.
+    // Contributor C publishes a different profile: the whole weighted
+    // domain falls back to latency-first, never least-hop.
     // The direct edge is slow (200 ms legacy) but lossy; the relay
     // edges are 25 ms each, so latency-first must pick the relay
     // while the least-hop table keeps naming the direct peer.
     let mut specs = triangle_specs(true);
-    specs[2].quality_first = false;
+    specs[2].quality_loss_weight = 3;
     let mut mesh = build_mesh(
         "quality-fallback-slow-direct",
         &specs,
@@ -980,7 +979,7 @@ async fn quality_delivery_fallback_slow_direct_selects_fast_relay() {
     assert_eq!(quality.policy, RouteQualityPolicy::LatencyFirst as i32);
     assert_eq!(
         quality.fallback_reason,
-        RouteQualityFallbackReason::MissingProfile as i32
+        RouteQualityFallbackReason::MismatchedProfile as i32
     );
     assert_eq!(quality.blocking_peer_id, Some(mesh.peer_id(2)));
     assert_eq!(quality.score, None);
@@ -1001,6 +1000,142 @@ async fn quality_delivery_fallback_slow_direct_selects_fast_relay() {
         "fallback relay handshake must transit weighted"
     );
 
+    mesh.stop().await;
+}
+
+/// Peer center as built before quality routing: it stores and serves
+/// the same reports, minus every quality field.
+#[derive(Clone)]
+struct LegacyCenter(PeerCenterServer);
+
+#[async_trait::async_trait]
+impl PeerCenterRpc for LegacyCenter {
+    type Controller = BaseController;
+
+    async fn report_peers(
+        &self,
+        ctrl: BaseController,
+        mut req: ReportPeersRequest,
+    ) -> crate::proto::rpc_types::error::Result<crate::proto::peer_rpc::ReportPeersResponse> {
+        if let Some(row) = req.peer_infos.as_mut() {
+            row.quality_profile = None;
+            for info in row.direct_peers.values_mut() {
+                info.quality_rtt_ms = None;
+                info.loss_rate_bps = None;
+            }
+        }
+        self.0.report_peers(ctrl, req).await
+    }
+
+    async fn get_global_peer_map(
+        &self,
+        ctrl: BaseController,
+        req: GetGlobalPeerMapRequest,
+    ) -> crate::proto::rpc_types::error::Result<GetGlobalPeerMapResponse> {
+        self.0.get_global_peer_map(ctrl, req).await
+    }
+}
+
+/// Mixed rollout through the real peer-center jobs: C is an old peer
+/// and also the elected primary center, which strips quality fields.
+/// The new peers A and B must still exchange quality through their own
+/// center and route A -> C around the lossy direct edge.
+#[tokio::test]
+async fn quality_delivery_mixed_rollout_with_legacy_center() {
+    let mut specs = triangle_specs(true);
+    specs[2].quality_first = false;
+    // Peer ids are random; rebuild until the old peer has the lowest.
+    let mut mesh = loop {
+        let mesh = build_mesh("quality-mixed-rollout", &specs, &[(0, 1), (0, 2), (1, 2)]).await;
+        if mesh.center_id() == mesh.peer_id(2) {
+            break mesh;
+        }
+        mesh.stop().await;
+    };
+    inject_symmetric(&mesh, 0, 2, 10, Some(1000));
+    inject_symmetric(&mesh, 0, 1, 20, Some(0));
+    inject_symmetric(&mesh, 1, 2, 20, Some(0));
+    for (idx, peer) in mesh.peers.iter().enumerate() {
+        peer.peer_center.init().await;
+        if idx == 2 {
+            peer.core
+                .get_peer_rpc_mgr()
+                .rpc_server()
+                .registry()
+                .register(
+                    crate::proto::peer_rpc::PeerCenterRpcServer::new(LegacyCenter(
+                        mesh.server.clone(),
+                    )),
+                    &mesh.network_name,
+                );
+        }
+    }
+
+    // Two fetch rounds (15 s apart) may be needed after both reports.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let quality = loop {
+        let quality = route_quality(&mesh, 0, 2).await.expect("quality route");
+        if quality.policy == RouteQualityPolicy::Quality as i32 && quality.score == Some(50) {
+            break quality;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mixed rollout never became loss-aware: {quality:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(quality.blocking_peer_id, None);
+    wait_weighted_next_hop(&mesh, 0, 2, 1, "mixed rollout").await;
+
+    // The primary really is a stripping center, yet diagnostics on a
+    // new peer show the quality fields it routes by.
+    let primary = mesh
+        .server
+        .get_global_peer_map(
+            BaseController::default(),
+            GetGlobalPeerMapRequest { digest: 0 },
+        )
+        .await
+        .unwrap();
+    assert!(primary.global_peer_map.contains_key(&mesh.peer_id(0)));
+    assert!(
+        primary
+            .global_peer_map
+            .values()
+            .all(|row| row.quality_profile.is_none())
+    );
+    let shown = mesh.peers[0].peer_center.global_peer_map_snapshot();
+    assert!(
+        shown.global_peer_map[&mesh.peer_id(0)]
+            .quality_profile
+            .is_some()
+    );
+
+    evict_end_to_end_session(&mesh, 0, 2);
+    clear_transits(&mesh);
+    send_delivered(&mut mesh, 0, 2, "mixed-rollout-payload").await;
+    assert!(
+        transits_between(&mesh, 1, 0, 2)
+            .iter()
+            .any(|observed| observed.packet_type == PacketType::Data as u8
+                && observed.from_peer_id == mesh.peer_id(0)),
+        "new -> old traffic must transit the new relay"
+    );
+
+    // The old peer keeps its own legacy routing to A.
+    assert!(route_quality(&mesh, 2, 0).await.is_none());
+    clear_transits(&mesh);
+    send_delivered(&mut mesh, 2, 0, "mixed-rollout-reply").await;
+    assert!(
+        transits_between(&mesh, 1, 0, 2)
+            .iter()
+            .all(|observed| observed.packet_type != PacketType::Data as u8),
+        "old -> new traffic stays on the old peer's direct route"
+    );
+
+    for peer in &mesh.peers {
+        peer.peer_center.stop().await;
+    }
     mesh.stop().await;
 }
 
