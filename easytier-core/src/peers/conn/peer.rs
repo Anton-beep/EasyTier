@@ -1113,6 +1113,7 @@ mod tests {
             peer.selected_quality(),
             Some(LinkSample {
                 rtt_us: 95_000,
+                avg_rtt_us: 95_000,
                 loss_bps: Some(0)
             })
         );
@@ -1124,6 +1125,7 @@ mod tests {
             peer.selected_quality(),
             Some(LinkSample {
                 rtt_us: 85_000,
+                avg_rtt_us: 85_000,
                 loss_bps: Some(0)
             })
         );
@@ -1237,6 +1239,7 @@ mod tests {
             peer.selected_quality(),
             Some(LinkSample {
                 rtt_us: 10_000,
+                avg_rtt_us: 10_000,
                 loss_bps: Some(0)
             })
         );
@@ -1254,6 +1257,7 @@ mod tests {
             peer.selected_quality(),
             Some(LinkSample {
                 rtt_us: 50_000,
+                avg_rtt_us: 50_000,
                 loss_bps: Some(0)
             })
         );
@@ -1404,6 +1408,7 @@ mod tests {
             peer.selected_quality(),
             Some(LinkSample {
                 rtt_us: 50_000,
+                avg_rtt_us: 50_000,
                 loss_bps: Some(0)
             })
         );
@@ -1532,7 +1537,7 @@ mod tests {
         assert_eq!(
             info.quality_profile,
             Some(crate::proto::peer_rpc::RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 2,
                 hop_penalty: 5,
             })

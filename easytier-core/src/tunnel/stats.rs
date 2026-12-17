@@ -74,6 +74,56 @@ impl WindowLatency {
             (T::from(sum)) / T::from(count)
         }
     }
+
+    /// Nearest-rank percentile over the recorded window. Returns `None` when
+    /// the window has no samples; the single writer may wrap concurrently, so
+    /// values are an approximate snapshot like the other relaxed readers.
+    pub fn percentile_latency_us(&self, percentile: u8) -> Option<u32> {
+        let count = self.count.load(Relaxed) as usize;
+        if count == 0 {
+            return None;
+        }
+        let count = count.min(self.latency_us_window_size as usize);
+        let next = self.latency_us_window_index.load(Relaxed);
+        let start = next.wrapping_sub(count as u32);
+        let mut values = Vec::with_capacity(count);
+        for offset in 0..count {
+            let slot = start.wrapping_add(offset as u32) % self.latency_us_window_size;
+            values.push(self.latency_us_window[slot as usize].load(Relaxed));
+        }
+        values.sort_unstable();
+        let percentile = usize::from(percentile.clamp(1, 100));
+        let rank = (count * percentile).div_ceil(100).clamp(1, count);
+        values.get(rank - 1).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentile_latency_uses_nearest_rank_and_window_rollover() {
+        let window = WindowLatency::new(32);
+        assert_eq!(window.percentile_latency_us(95), None);
+        for value in 1..=32u32 {
+            window.record_latency(value);
+        }
+        assert_eq!(window.percentile_latency_us(95), Some(31));
+        assert_eq!(window.get_latency_us::<u32>(), 16);
+        for value in 33..=40u32 {
+            window.record_latency(value);
+        }
+        assert_eq!(window.percentile_latency_us(95), Some(39));
+        assert_eq!(window.percentile_latency_us(100), Some(40));
+    }
+
+    #[test]
+    fn single_sample_is_its_own_p95() {
+        let window = WindowLatency::new(32);
+        window.record_latency(10_000);
+        assert_eq!(window.percentile_latency_us(95), Some(10_000));
+    }
 }
 
 #[derive(Debug)]

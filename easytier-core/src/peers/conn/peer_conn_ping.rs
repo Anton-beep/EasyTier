@@ -20,7 +20,7 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::{
         conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error,
-        quality::LinkSample,
+        quality::{LinkSample, QUALITY_RTT_WINDOW_SIZE},
     },
     tunnel::{
         mpsc::MpscTunnelSender,
@@ -175,6 +175,7 @@ pub struct PeerConnPinger {
     sink: MpscTunnelSender,
     ctrl_sender: broadcast::Sender<ZCPacket>,
     latency_stats: Arc<WindowLatency>,
+    rtt_tail_stats: Arc<WindowLatency>,
     loss_rate_stats: Arc<AtomicU32>,
     quality_sample: Arc<ArcSwapOption<LinkSample>>,
     throughput_stats: Arc<Throughput>,
@@ -201,6 +202,7 @@ impl PeerConnPinger {
         sink: MpscTunnelSender,
         ctrl_sender: broadcast::Sender<ZCPacket>,
         latency_stats: Arc<WindowLatency>,
+        rtt_tail_stats: Arc<WindowLatency>,
         loss_rate_stats: Arc<AtomicU32>,
         quality_sample: Arc<ArcSwapOption<LinkSample>>,
         throughput_stats: Arc<Throughput>,
@@ -215,6 +217,7 @@ impl PeerConnPinger {
             peer_id,
             sink,
             latency_stats,
+            rtt_tail_stats,
             ctrl_sender,
             loss_rate_stats,
             quality_sample,
@@ -303,7 +306,7 @@ impl PeerConnPinger {
     /// percent loss fraction. A liveness echo proves reachability but
     /// supplies no RTT; only a matching Pong records latency.
     fn record_probe_result(
-        &self,
+        &mut self,
         ret: &Result<PingResponse, Error>,
         loss_window: &WindowLatency,
         loss_counter: &AtomicU32,
@@ -311,6 +314,7 @@ impl PeerConnPinger {
         if let Ok(response) = ret {
             if let PingResponse::Pong(lat) = response {
                 self.latency_stats.record_latency(*lat as u32);
+                self.rtt_tail_stats.record_latency(*lat as u32);
             }
             loss_window.record_latency(0);
             loss_counter.store(0, Ordering::Relaxed);
@@ -319,11 +323,13 @@ impl PeerConnPinger {
             loss_counter.fetch_add(1, Ordering::Relaxed);
         }
 
-        // This task is the single recording task for both windows, so the
+        // This task is the single recording task for these windows, so the
         // snapshots taken here form one coherent sample.
-        let sample = LinkSample::from_window_snapshots(
-            self.latency_stats.snapshot(),
+        let sample = LinkSample::from_measurements(
+            self.rtt_tail_stats.percentile_latency_us(95),
+            self.rtt_tail_stats.get_latency_us::<u32>(),
             loss_window.snapshot(),
+            None,
         );
         self.publish_quality_sample(sample);
 
@@ -490,6 +496,7 @@ mod tests {
             sender,
             ctrl_sender.clone(),
             Arc::new(WindowLatency::new(15)),
+            Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
             Arc::new(AtomicU32::new(0)),
             Arc::new(ArcSwapOption::empty()),
             Arc::new(Throughput::new()),
@@ -640,6 +647,7 @@ mod tests {
             tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
+            Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
             Arc::new(AtomicU32::new(0)),
             Arc::new(ArcSwapOption::empty()),
             throughput.clone(),
@@ -700,6 +708,7 @@ mod tests {
             local_tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
+            Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
             Arc::new(AtomicU32::new(0)),
             Arc::new(ArcSwapOption::empty()),
             Arc::new(Throughput::new()),
@@ -727,12 +736,13 @@ mod tests {
         let tunnel = MpscTunnel::new(local_tunnel, None);
         let (ctrl_sender, _) = broadcast::channel(16);
         let quality_sample = Arc::new(ArcSwapOption::empty());
-        let pinger = PeerConnPinger::new(
+        let mut pinger = PeerConnPinger::new(
             1,
             2,
             tunnel.get_sink(),
             ctrl_sender,
             Arc::new(WindowLatency::new(15)),
+            Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
             Arc::new(AtomicU32::new(0)),
             quality_sample.clone(),
             Arc::new(Throughput::new()),
@@ -743,10 +753,10 @@ mod tests {
         );
         let loss_window = WindowLatency::new(100);
         let loss_counter = AtomicU32::new(0);
-        let published = |pinger: &PeerConnPinger,
-                         ret: &Result<PingResponse, Error>,
-                         loss_window: &WindowLatency,
-                         loss_counter: &AtomicU32| {
+        let published = |pinger: &mut PeerConnPinger,
+                             ret: &Result<PingResponse, Error>,
+                             loss_window: &WindowLatency,
+                             loss_counter: &AtomicU32| {
             pinger.record_probe_result(ret, loss_window, loss_counter);
             quality_sample.load_full().map(|sample| *sample)
         };
@@ -754,13 +764,14 @@ mod tests {
         // A matching Pong establishes the RTT; loss stays unknown in warm-up.
         assert_eq!(
             published(
-                &pinger,
+                &mut pinger,
                 &Ok(PingResponse::Pong(10_000)),
                 &loss_window,
                 &loss_counter
             ),
             Some(LinkSample {
                 rtt_us: 10_000,
+                avg_rtt_us: 10_000,
                 loss_bps: None,
             })
         );
@@ -769,7 +780,7 @@ mod tests {
         // after 19 further echoes the 20th attempt makes zero loss measured.
         for _ in 0..19 {
             published(
-                &pinger,
+                &mut pinger,
                 &Ok(PingResponse::LivenessEcho),
                 &loss_window,
                 &loss_counter,
@@ -779,6 +790,7 @@ mod tests {
             quality_sample.load_full().map(|sample| *sample),
             Some(LinkSample {
                 rtt_us: 10_000,
+                avg_rtt_us: 10_000,
                 loss_bps: Some(0),
             })
         );
@@ -788,13 +800,14 @@ mod tests {
         // and are published as 5 failures in 25 attempts.
         let failure = Err(Error::WaitRespError("timeout".to_owned()));
         for _ in 0..5 {
-            published(&pinger, &failure, &loss_window, &loss_counter);
+            published(&mut pinger, &failure, &loss_window, &loss_counter);
         }
         assert_eq!(loss_counter.load(Ordering::Relaxed), 5);
         assert_eq!(
             quality_sample.load_full().map(|sample| *sample),
             Some(LinkSample {
                 rtt_us: 10_000,
+                avg_rtt_us: 10_000,
                 loss_bps: Some(2000),
             })
         );

@@ -36,7 +36,7 @@ use super::{
 use crate::peers::{
     PacketRecvChan, PeerConnectionOrigin, PeerPacketIngress,
     context::{ArcPeerContext, NetworkIdentity, NetworkSecretDigest},
-    quality::LinkSample,
+    quality::{LinkSample, QUALITY_RTT_WINDOW_SIZE},
     send_peer_packet_to_chan,
     traffic_metrics::data_packet_payload_len,
 };
@@ -306,6 +306,7 @@ pub struct PeerConn {
     ctrl_resp_sender: broadcast::Sender<ZCPacket>,
 
     latency_stats: Arc<WindowLatency>,
+    rtt_tail_stats: Arc<WindowLatency>,
     published_quality_sample: Arc<ArcSwapOption<LinkSample>>,
     /// Test-only frozen measurement injected at the probe boundary.
     /// While set it wins over samples published by the live ping task,
@@ -415,6 +416,7 @@ impl PeerConn {
             ctrl_resp_sender: ctrl_sender,
 
             latency_stats: Arc::new(WindowLatency::new(15)),
+            rtt_tail_stats: Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
             published_quality_sample: Arc::new(ArcSwapOption::empty()),
             #[cfg(test)]
             quality_sample_override_for_test: Arc::new(ArcSwapOption::empty()),
@@ -1404,6 +1406,7 @@ impl PeerConn {
             self.sink.clone(),
             self.ctrl_resp_sender.clone(),
             self.latency_stats.clone(),
+            self.rtt_tail_stats.clone(),
             self.loss_rate_stats.clone(),
             self.published_quality_sample.clone(),
             self.throughput.clone(),
@@ -1538,9 +1541,15 @@ impl PeerConn {
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.quality_sample_override_for_test.store(None);
         self.latency_stats.record_latency(latency_us);
+        self.rtt_tail_stats.record_latency(latency_us);
         // Test-only injection has no running probe window, so publish the
         // injected RTT with loss unknown rather than measured zero.
-        let sample = LinkSample::from_window_snapshots(self.latency_stats.snapshot(), (0, 0));
+        let sample = LinkSample::from_measurements(
+            self.rtt_tail_stats.percentile_latency_us(95),
+            self.rtt_tail_stats.get_latency_us::<u32>(),
+            (0, 0),
+            None,
+        );
         self.published_quality_sample.store(sample.map(Arc::new));
     }
 
@@ -1552,7 +1561,21 @@ impl PeerConn {
 
     #[cfg(test)]
     pub(crate) fn record_quality_sample_for_test(&self, rtt_us: u64, loss_bps: Option<u32>) {
-        let sample = LinkSample { rtt_us, loss_bps };
+        self.record_quality_sample_with_avg_for_test(rtt_us, rtt_us, loss_bps);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_quality_sample_with_avg_for_test(
+        &self,
+        rtt_us: u64,
+        avg_rtt_us: u64,
+        loss_bps: Option<u32>,
+    ) {
+        let sample = LinkSample {
+            rtt_us,
+            avg_rtt_us,
+            loss_bps,
+        };
         self.published_quality_sample.store(Some(Arc::new(sample)));
         // Freeze the injected observation against later live pings on
         // this connection; clearing it (above) resumes live samples.
@@ -1947,6 +1970,7 @@ mod tests {
             conn.quality_sample(),
             Some(LinkSample {
                 rtt_us: 10_000,
+                avg_rtt_us: 10_000,
                 loss_bps: None,
             })
         );
