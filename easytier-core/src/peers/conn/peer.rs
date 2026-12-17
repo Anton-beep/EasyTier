@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -37,6 +38,8 @@ use tokio_util::task::AbortOnDropHandle;
 type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
+const RECOVERY_HEALTHY_TICKS: u32 = 6;
+
 /// Quality hold state guarded by `Peer::default_conn_update_lock`, the
 /// existing selection lock.
 #[derive(Default)]
@@ -44,22 +47,40 @@ struct QualitySelectionState {
     incumbent_id: Option<PeerConnId>,
     pending_challenger_id: Option<PeerConnId>,
     pending_streak: u32,
+    recovering: BTreeMap<PeerConnId, u32>,
 }
 
+#[derive(Clone)]
 struct RankedMeasuredConn {
     conn: ArcPeerConn,
     sample: LinkSample,
     score: u64,
 }
 
+fn ranked_key(ranked: &RankedMeasuredConn) -> (u64, u64, PeerConnId) {
+    (
+        ranked.score,
+        ranked.sample.rtt_us,
+        ranked.conn.get_conn_id(),
+    )
+}
+
 /// Rank live connections for quality mode: measured links by
 /// `(score, raw RTT, UUID)` first, then the legacy unmeasured startup
-/// classes (with the UUID as a stable final tie-break).
+/// classes (with the UUID as a stable final tie-break). Recovering links
+/// are returned only in the all-measured fallback used when no eligible
+/// measured link remains.
 fn rank_quality_conns(
     conns: &ConnMap,
     profile: QualityProfile,
-) -> (Option<RankedMeasuredConn>, Option<ArcPeerConn>) {
+    recovering: &BTreeMap<PeerConnId, u32>,
+) -> (
+    Option<RankedMeasuredConn>,
+    Option<RankedMeasuredConn>,
+    Option<ArcPeerConn>,
+) {
     let mut best_measured: Option<RankedMeasuredConn> = None;
+    let mut best_measured_any: Option<RankedMeasuredConn> = None;
     let mut best_unmeasured: Option<(u8, PeerConnId, ArcPeerConn)> = None;
     for entry in conns.iter() {
         let conn = entry.value();
@@ -73,17 +94,18 @@ fn rank_quality_conns(
                     sample,
                     score: profile.score(sample.rtt_ms(), sample.loss_bps),
                 };
-                let better = match &best_measured {
-                    None => true,
-                    Some(best) => {
-                        (
-                            ranked.score,
-                            ranked.sample.rtt_us,
-                            ranked.conn.get_conn_id(),
-                        ) < (best.score, best.sample.rtt_us, best.conn.get_conn_id())
-                    }
-                };
-                if better {
+                let key = ranked_key(&ranked);
+                if best_measured_any
+                    .as_ref()
+                    .is_none_or(|best| key < ranked_key(best))
+                {
+                    best_measured_any = Some(ranked.clone());
+                }
+                if !recovering.contains_key(&conn.get_conn_id())
+                    && best_measured
+                        .as_ref()
+                        .is_none_or(|best| key < ranked_key(best))
+                {
                     best_measured = Some(ranked);
                 }
             }
@@ -99,7 +121,44 @@ fn rank_quality_conns(
             }
         }
     }
-    (best_measured, best_unmeasured.map(|(_, _, conn)| conn))
+    (
+        best_measured,
+        best_measured_any,
+        best_unmeasured.map(|(_, _, conn)| conn),
+    )
+}
+
+fn update_recovery_state(state: &mut QualitySelectionState, conns: &ConnMap) {
+    state.recovering.retain(|conn_id, _| {
+        conns
+            .get(conn_id)
+            .is_some_and(|conn| !conn.value().is_closed())
+    });
+    let mut cleared = Vec::new();
+    for entry in conns.iter() {
+        let conn = entry.value();
+        if conn.is_closed() {
+            continue;
+        }
+        let conn_id = *entry.key();
+        match conn.quality_sample() {
+            Some(sample) if sample.has_tail_spike() => {
+                state.recovering.insert(conn_id, 0);
+            }
+            Some(_) => {
+                if let Some(healthy_ticks) = state.recovering.get_mut(&conn_id) {
+                    *healthy_ticks = healthy_ticks.saturating_add(1);
+                    if *healthy_ticks >= RECOVERY_HEALTHY_TICKS {
+                        cleared.push(conn_id);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    for conn_id in cleared {
+        state.recovering.remove(&conn_id);
+    }
 }
 
 fn live_incumbent(
@@ -133,9 +192,13 @@ fn evaluate_quality_selection(
     default_conn: &Arc<ArcSwapOption<PeerConn>>,
     profile: QualityProfile,
 ) {
-    let (best_measured, best_unmeasured) = rank_quality_conns(conns, profile);
+    let (best_measured, best_measured_any, best_unmeasured) =
+        rank_quality_conns(conns, profile, &state.recovering);
     let Some(incumbent) = live_incumbent(conns, default_conn, state) else {
-        let selected = best_measured.map(|best| best.conn).or(best_unmeasured);
+        let selected = best_measured
+            .or(best_measured_any)
+            .map(|best| best.conn)
+            .or(best_unmeasured);
         if let Some(conn) = selected {
             state.incumbent_id = Some(conn.get_conn_id());
             clear_quality_pending(state);
@@ -207,22 +270,26 @@ fn run_maintenance_tick(
     let active = data_active.swap(false, Ordering::Relaxed);
 
     if let Some(profile) = profile {
+        let recovering_ids: BTreeSet<PeerConnId>;
         {
             let mut state = selection_lock.lock();
+            update_recovery_state(&mut state, conns);
             evaluate_quality_selection(&mut state, conns, default_conn, profile);
+            recovering_ids = state.recovering.keys().copied().collect();
         }
         // Fast sampling during data activity (even with a single connection),
-        // and for any link with outstanding probe loss until its window
-        // clears, so a displaced lossy link can recover. Idle healthy links
-        // return to adaptive probing.
+        // and while a link has outstanding loss, a tail spike, or recovery
+        // probation, so degraded links can clear their window promptly. Idle
+        // healthy links return to adaptive probing.
         for entry in conns.iter() {
             let conn = entry.value();
-            let outstanding_loss = conn
-                .quality_sample()
-                .and_then(|sample| sample.loss_bps)
-                .is_some_and(|loss_bps| loss_bps > 0);
+            let degraded = conn.quality_sample().is_some_and(|sample| {
+                sample.has_tail_spike()
+                    || sample.loss_bps.is_some_and(|loss_bps| loss_bps > 0)
+            });
+            let recovering = recovering_ids.contains(&conn.get_conn_id());
             conn.fast_ping
-                .store(active || outstanding_loss, Ordering::Relaxed);
+                .store(active || degraded || recovering, Ordering::Relaxed);
         }
     } else {
         // Legacy maintenance unchanged: clear the cached default above one
@@ -231,6 +298,7 @@ fn run_maintenance_tick(
             let mut state = selection_lock.lock();
             state.incumbent_id = None;
             clear_quality_pending(&mut state);
+            state.recovering.clear();
         }
         if conns.len() > 1 {
             default_conn.store(None);
@@ -332,6 +400,7 @@ impl Peer {
                                 if quality_state.pending_challenger_id == Some(ret) {
                                     clear_quality_pending(&mut quality_state);
                                 }
+                                quality_state.recovering.remove(&ret);
                                 let removed_conn = conns_copy.remove(&ret);
                                 if let Some((_, conn)) = removed_conn.as_ref() {
                                     let cached_conn = default_conn_copy.load();
@@ -490,7 +559,8 @@ impl Peer {
             // On-demand selection: elect when idle, replace a closed or
             // unmeasured incumbent immediately, but never advance the hold
             // streak on reads — only maintenance ticks count.
-            let (best_measured, best_unmeasured) = rank_quality_conns(&self.conns, profile);
+            let (best_measured, best_measured_any, best_unmeasured) =
+                rank_quality_conns(&self.conns, profile, &quality_state.recovering);
             if let Some(incumbent) = live_incumbent(&self.conns, &self.default_conn, &quality_state)
             {
                 let incumbent_id = incumbent.get_conn_id();
@@ -509,7 +579,10 @@ impl Peer {
                 self.default_conn.store(Some(incumbent.clone()));
                 return Some(incumbent);
             }
-            let selected = best_measured.map(|best| best.conn).or(best_unmeasured);
+            let selected = best_measured
+                .or(best_measured_any)
+                .map(|best| best.conn)
+                .or(best_unmeasured);
             if let Some(conn) = selected.as_ref() {
                 quality_state.incumbent_id = Some(conn.get_conn_id());
                 clear_quality_pending(&mut quality_state);
@@ -818,6 +891,20 @@ mod tests {
     /// (hop penalty 5, zero loss): RTT is `score - 5` milliseconds.
     fn set_quality_score(peer: &Peer, conn_id: PeerConnId, score: u64) {
         set_quality_sample(peer, conn_id, (score - 5) * 1000, Some(0));
+    }
+
+    fn set_quality_tail_sample(
+        peer: &Peer,
+        conn_id: PeerConnId,
+        p95_rtt_us: u64,
+        avg_rtt_us: u64,
+        loss_bps: Option<u32>,
+    ) {
+        peer.conns
+            .get(&conn_id)
+            .unwrap()
+            .value()
+            .record_quality_sample_with_avg_for_test(p95_rtt_us, avg_rtt_us, loss_bps);
     }
 
     async fn wait_until_closed(peer: &Peer, conn_id: PeerConnId) {
@@ -1184,6 +1271,76 @@ mod tests {
         set_quality_score(&peer, incumbent, 90);
         peer.maintenance_tick();
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+    }
+
+    #[tokio::test]
+    async fn quality_tail_spike_enters_recovery_probation() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (stalled, _stalled_server) = add_connection(&peer, sender.clone(), None).await;
+        let (healthy, _healthy_server) = add_connection(&peer, sender, None).await;
+        set_quality_sample(&peer, stalled, 20_000, Some(0));
+        set_quality_sample(&peer, healthy, 50_000, Some(0));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
+
+        let fast_ping = |peer: &Peer, conn_id: PeerConnId| {
+            peer.conns
+                .get(&conn_id)
+                .unwrap()
+                .value()
+                .fast_ping
+                .load(Ordering::Relaxed)
+        };
+
+        set_quality_tail_sample(&peer, stalled, 3_000_000, 20_000, Some(0));
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
+        assert!(fast_ping(&peer, stalled));
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), healthy);
+
+        // Heal the stalled link: it is cheaper again, but must stay healthy
+        // for RECOVERY_HEALTHY_TICKS maintenance ticks before challenging.
+        set_quality_sample(&peer, stalled, 20_000, Some(0));
+        set_quality_sample(&peer, healthy, 50_000, Some(0));
+        for tick in 0..RECOVERY_HEALTHY_TICKS {
+            peer.maintenance_tick();
+            assert_eq!(
+                peer.select_conn().unwrap().get_conn_id(),
+                healthy,
+                "tick {tick}"
+            );
+            if tick + 1 < RECOVERY_HEALTHY_TICKS {
+                assert!(fast_ping(&peer, stalled), "recovering fast ping {tick}");
+            } else {
+                assert!(!fast_ping(&peer, stalled), "recovery cleared fast ping");
+            }
+        }
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
+    }
+
+    #[tokio::test]
+    async fn quality_recovery_probation_closure_fallback() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (stalled, _stalled_server) = add_connection(&peer, sender.clone(), None).await;
+        let (healthy, healthy_server) = add_connection(&peer, sender, None).await;
+        set_quality_sample(&peer, stalled, 20_000, Some(0));
+        set_quality_sample(&peer, healthy, 50_000, Some(0));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
+
+        set_quality_tail_sample(&peer, stalled, 3_000_000, 20_000, Some(0));
+        peer.maintenance_tick();
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), healthy);
+
+        // Still recovering, but closure must never strand traffic.
+        set_quality_sample(&peer, stalled, 20_000, Some(0));
+        drop(healthy_server);
+        wait_until_closed(&peer, healthy).await;
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
     }
 
     #[tokio::test]
