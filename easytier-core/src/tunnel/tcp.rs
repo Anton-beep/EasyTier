@@ -1,8 +1,8 @@
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::{
     proto::common::TunnelInfo,
-    socket::tcp::VirtualTcpSocket,
+    socket::tcp::{TcpRetransmitStats, VirtualTcpSocket},
     tunnel::framed::{FramedReader, FramedWriter, TCP_MTU_BYTES},
     tunnel::{SplitTunnel, Tunnel, TunnelError},
 };
@@ -11,14 +11,21 @@ pub struct TcpTunnel<S> {
     info: Option<TunnelInfo>,
     socket: StdMutex<Option<S>>,
     max_packet_size: usize,
+    retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
 }
 
 impl<S> TcpTunnel<S> {
-    fn new(socket: S, tunnel_info: TunnelInfo, max_packet_size: usize) -> Self {
+    fn new(
+        socket: S,
+        tunnel_info: TunnelInfo,
+        max_packet_size: usize,
+        retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
+    ) -> Self {
         Self {
             info: Some(tunnel_info),
             socket: StdMutex::new(Some(socket)),
             max_packet_size,
+            retransmit_stats,
         }
     }
 }
@@ -44,6 +51,10 @@ where
     fn info(&self) -> Option<TunnelInfo> {
         self.info.clone()
     }
+
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+        self.retransmit_stats.clone()
+    }
 }
 
 pub struct TcpTunnelUpgrader {
@@ -68,10 +79,12 @@ impl TcpTunnelUpgrader {
     where
         S: VirtualTcpSocket,
     {
+        let retransmit_stats = socket.tcp_retransmit_stats();
         Ok(Box::new(TcpTunnel::new(
             socket,
             self.tunnel_info,
             self.max_packet_size,
+            retransmit_stats,
         )))
     }
 }

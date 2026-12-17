@@ -7,11 +7,16 @@
 //! on top of them, and the packet encryption primitives (`encrypt`,
 //! `secure_datagram`) shared by tunnels and peer sessions.
 
-use std::{fmt::Debug, pin::Pin};
+use std::{fmt::Debug, pin::Pin, sync::Arc};
 
 use futures::{Sink, Stream};
 
-use crate::{foundation::time::error::Elapsed, packet::ZCPacket, proto::common::TunnelInfo};
+use crate::{
+    foundation::time::error::Elapsed,
+    packet::ZCPacket,
+    proto::common::TunnelInfo,
+    socket::tcp::TcpRetransmitStats,
+};
 
 pub use crate::socket::IpVersion;
 
@@ -89,6 +94,9 @@ pub type SplitTunnel = (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>
 pub trait Tunnel: Send {
     fn split(&self) -> SplitTunnel;
     fn info(&self) -> Option<TunnelInfo>;
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+        None
+    }
 }
 
 impl std::fmt::Debug for dyn Tunnel {

@@ -2,14 +2,16 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
 use easytier_core::{
     socket::tcp::{
-        TcpBindOptions, TcpConnectOptions, TcpListenOptions, TcpListenPurpose, TcpSocketPurpose,
-        VirtualTcpListener, VirtualTcpSocket, VirtualTcpSplit,
+        TcpBindOptions, TcpConnectOptions, TcpListenOptions, TcpListenPurpose,
+        TcpRetransmitCounters, TcpRetransmitStats, TcpSocketPurpose, VirtualTcpListener,
+        VirtualTcpSocket, VirtualTcpSplit,
     },
     tunnel::TunnelError,
 };
@@ -177,6 +179,69 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
             #[cfg(unix)]
             RuntimeTcpSocketInner::Unix(_) => None,
         }
+    }
+
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+        #[cfg(target_os = "linux")]
+        if let RuntimeTcpSocketInner::Tcp(stream) = &self.inner {
+            return linux_tcp_retransmit_stats(stream);
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxTcpRetransmitStats {
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tcp_retransmit_stats(stream: &TcpStream) -> Option<Arc<dyn TcpRetransmitStats>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let fd = unsafe { nix::libc::fcntl(stream.as_raw_fd(), nix::libc::F_DUPFD_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    Some(Arc::new(LinuxTcpRetransmitStats { fd }))
+}
+
+#[cfg(target_os = "linux")]
+impl TcpRetransmitStats for LinuxTcpRetransmitStats {
+    fn counters(&self) -> Option<TcpRetransmitCounters> {
+        use std::os::fd::AsRawFd;
+
+        let mut info: nix::libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<nix::libc::tcp_info>() as nix::libc::socklen_t;
+        let result = unsafe {
+            nix::libc::getsockopt(
+                self.fd.as_raw_fd(),
+                nix::libc::IPPROTO_TCP,
+                nix::libc::TCP_INFO,
+                &mut info as *mut _ as *mut nix::libc::c_void,
+                &mut len,
+            )
+        };
+        if result != 0 {
+            return None;
+        }
+        let covered = len as usize;
+        let data_segs_end = std::mem::offset_of!(nix::libc::tcp_info, tcpi_data_segs_out)
+            + std::mem::size_of::<u32>();
+        let segs_end = std::mem::offset_of!(nix::libc::tcp_info, tcpi_segs_out)
+            + std::mem::size_of::<u32>();
+        let sent_segments = if covered >= data_segs_end {
+            info.tcpi_data_segs_out
+        } else if covered >= segs_end {
+            info.tcpi_segs_out
+        } else {
+            return None;
+        };
+        Some(TcpRetransmitCounters {
+            retransmitted_segments: info.tcpi_total_retrans,
+            sent_segments,
+        })
     }
 }
 
@@ -412,5 +477,26 @@ mod tests {
             native_reuse_addr(&TcpBindOptions::default()),
             native_reuse_addr_default()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_tcp_socket_exposes_retransmit_stats_after_split() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let client = RuntimeTcpSocket::new(client.unwrap());
+        let _server = accepted.unwrap();
+        let stats = client
+            .tcp_retransmit_stats()
+            .expect("Linux TCP socket exposes TCP_INFO stats");
+
+        let (_reader, mut writer) = client.into_split();
+        writer.write_all(b"ping").await.unwrap();
+        writer.flush().await.unwrap();
+
+        let _counters = stats
+            .counters()
+            .expect("stats remain readable after split");
     }
 }

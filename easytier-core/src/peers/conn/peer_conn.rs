@@ -46,6 +46,7 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::conn::peer_session::{PeerSessionStore, SessionKey, UpsertResponderSessionReturn},
     peers::error::Error,
+    socket::tcp::TcpRetransmitStats,
     proto::{
         common::{SecureModeConfig, TunnelInfo},
         core_peer::peer::{PeerConnInfo, PeerConnStats},
@@ -307,6 +308,7 @@ pub struct PeerConn {
 
     latency_stats: Arc<WindowLatency>,
     rtt_tail_stats: Arc<WindowLatency>,
+    tcp_retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
     published_quality_sample: Arc<ArcSwapOption<LinkSample>>,
     /// Test-only frozen measurement injected at the probe boundary.
     /// While set it wins over samples published by the live ping task,
@@ -361,6 +363,7 @@ impl PeerConn {
     ) -> Self {
         let flags = context.flags();
         let tunnel_info = tunnel.info();
+        let tcp_retransmit_stats = tunnel.tcp_retransmit_stats();
         let (ctrl_sender, _ctrl_receiver) = broadcast::channel(8);
 
         let secure_mode_cfg = context.secure_mode();
@@ -417,6 +420,7 @@ impl PeerConn {
 
             latency_stats: Arc::new(WindowLatency::new(15)),
             rtt_tail_stats: Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
+            tcp_retransmit_stats,
             published_quality_sample: Arc::new(ArcSwapOption::empty()),
             #[cfg(test)]
             quality_sample_override_for_test: Arc::new(ArcSwapOption::empty()),
@@ -1414,7 +1418,8 @@ impl PeerConn {
             self.get_conn_info().network_name,
             self.liveness.clone(),
             self.max_ping_interval(),
-        );
+        )
+        .with_tcp_retransmit_stats(self.tcp_retransmit_stats.clone());
         pingpong.fast_ping = self.fast_ping.clone();
 
         let close_event_notifier = self.close_event_notifier.clone();

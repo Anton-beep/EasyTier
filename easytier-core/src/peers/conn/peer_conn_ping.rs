@@ -20,8 +20,9 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::{
         conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error,
-        quality::{LinkSample, QUALITY_RTT_WINDOW_SIZE},
+        quality::{LinkSample, TransportLossWindow},
     },
+    socket::tcp::{TcpRetransmitCounters, TcpRetransmitStats},
     tunnel::{
         mpsc::MpscTunnelSender,
         stats::{Throughput, WindowLatency},
@@ -168,6 +169,41 @@ impl PingIntervalController {
     }
 }
 
+struct TransportLossTracker {
+    stats: Option<Arc<dyn TcpRetransmitStats>>,
+    last: Option<TcpRetransmitCounters>,
+    window: TransportLossWindow,
+}
+
+impl TransportLossTracker {
+    fn new(stats: Option<Arc<dyn TcpRetransmitStats>>) -> Self {
+        Self {
+            stats,
+            last: None,
+            window: TransportLossWindow::default(),
+        }
+    }
+
+    fn sample(&mut self) -> Option<u32> {
+        if let Some(stats) = &self.stats
+            && let Some(current) = stats.counters()
+        {
+            if let Some(previous) = self.last {
+                self.window.record(
+                    current
+                        .retransmitted_segments
+                        .wrapping_sub(previous.retransmitted_segments),
+                    current
+                        .sent_segments
+                        .wrapping_sub(previous.sent_segments),
+                );
+            }
+            self.last = Some(current);
+        }
+        self.window.loss_bps()
+    }
+}
+
 pub struct PeerConnPinger {
     pub(super) fast_ping: Arc<AtomicBool>,
     my_peer_id: PeerId,
@@ -176,6 +212,7 @@ pub struct PeerConnPinger {
     ctrl_sender: broadcast::Sender<ZCPacket>,
     latency_stats: Arc<WindowLatency>,
     rtt_tail_stats: Arc<WindowLatency>,
+    transport_loss: TransportLossTracker,
     loss_rate_stats: Arc<AtomicU32>,
     quality_sample: Arc<ArcSwapOption<LinkSample>>,
     throughput_stats: Arc<Throughput>,
@@ -218,6 +255,7 @@ impl PeerConnPinger {
             sink,
             latency_stats,
             rtt_tail_stats,
+            transport_loss: TransportLossTracker::new(None),
             ctrl_sender,
             loss_rate_stats,
             quality_sample,
@@ -227,6 +265,14 @@ impl PeerConnPinger {
             liveness,
             max_interval,
         }
+    }
+
+    pub(super) fn with_tcp_retransmit_stats(
+        mut self,
+        stats: Option<Arc<dyn TcpRetransmitStats>>,
+    ) -> Self {
+        self.transport_loss = TransportLossTracker::new(stats);
+        self
     }
 
     fn new_ping_packet(my_node_id: PeerId, peer_id: PeerId, seq: u32) -> ZCPacket {
@@ -329,7 +375,7 @@ impl PeerConnPinger {
             self.rtt_tail_stats.percentile_latency_us(95),
             self.rtt_tail_stats.get_latency_us::<u32>(),
             loss_window.snapshot(),
-            None,
+            self.transport_loss.sample(),
         );
         self.publish_quality_sample(sample);
 
@@ -445,6 +491,7 @@ mod tests {
     use crate::{
         packet::PacketType,
         peers::conn::peer_conn_liveness::PeerConnLiveness,
+        peers::quality::QUALITY_RTT_WINDOW_SIZE,
         peers::test_support::NoopPeerContext,
         tunnel::{
             Tunnel, filter::TunnelWithFilter, mpsc::MpscTunnel, ring::create_ring_tunnel_pair,
@@ -811,5 +858,116 @@ mod tests {
                 loss_bps: Some(2000),
             })
         );
+    }
+
+    struct FakeTcpStats {
+        counters: std::sync::Mutex<Option<crate::socket::tcp::TcpRetransmitCounters>>,
+    }
+
+    impl FakeTcpStats {
+        fn set(&self, counters: Option<crate::socket::tcp::TcpRetransmitCounters>) {
+            *self.counters.lock().unwrap() = counters;
+        }
+    }
+
+    impl crate::socket::tcp::TcpRetransmitStats for FakeTcpStats {
+        fn counters(&self) -> Option<crate::socket::tcp::TcpRetransmitCounters> {
+            *self.counters.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_tcp_retransmit_loss_combines_with_probe_loss() {
+        use crate::socket::tcp::TcpRetransmitCounters;
+
+        let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let quality_sample = Arc::new(ArcSwapOption::empty());
+        let fake = Arc::new(FakeTcpStats {
+            counters: std::sync::Mutex::new(Some(TcpRetransmitCounters {
+                retransmitted_segments: 0,
+                sent_segments: 0,
+            })),
+        });
+        let mut pinger = PeerConnPinger::new(
+            1,
+            2,
+            tunnel.get_sink(),
+            ctrl_sender,
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
+            Arc::new(AtomicU32::new(0)),
+            quality_sample.clone(),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        )
+        .with_tcp_retransmit_stats(Some(fake.clone()));
+        let loss_window = WindowLatency::new(100);
+        let loss_counter = AtomicU32::new(0);
+        let sample = || quality_sample.load_full().map(|sample| *sample);
+
+        // Baseline counters; one attempt leaves probe loss unknown and no
+        // transport delta has accumulated yet.
+        pinger.record_probe_result(
+            &Ok(PingResponse::Pong(10_000)),
+            &loss_window,
+            &loss_counter,
+        );
+        assert_eq!(
+            sample(),
+            Some(LinkSample {
+                rtt_us: 10_000,
+                avg_rtt_us: 10_000,
+                loss_bps: None,
+            })
+        );
+
+        // Ten one-percent deltas make transport loss 1000 bps before the
+        // 20-attempt probe-loss warm-up completes.
+        for tick in 1..=10u32 {
+            fake.set(Some(TcpRetransmitCounters {
+                retransmitted_segments: tick,
+                sent_segments: tick * 10,
+            }));
+            pinger.record_probe_result(
+                &Ok(PingResponse::LivenessEcho),
+                &loss_window,
+                &loss_counter,
+            );
+        }
+        assert_eq!(sample().unwrap().loss_bps, Some(1000));
+
+        // Five probe failures in 25 attempts are 2000 bps, which dominates
+        // the transport estimate.
+        for _ in 0..5 {
+            pinger.record_probe_result(
+                &Err(Error::WaitRespError("timeout".to_owned())),
+                &loss_window,
+                &loss_counter,
+            );
+        }
+        for _ in 0..9 {
+            pinger.record_probe_result(
+                &Ok(PingResponse::LivenessEcho),
+                &loss_window,
+                &loss_counter,
+            );
+        }
+        assert_eq!(sample().unwrap().loss_bps, Some(2000));
+
+        // A temporarily unavailable counter read does not clear the sample:
+        // the probe denominator grows to 26 attempts (1923 bps), while the
+        // retained transport window stays available for the next read.
+        fake.set(None);
+        pinger.record_probe_result(
+            &Ok(PingResponse::LivenessEcho),
+            &loss_window,
+            &loss_counter,
+        );
+        assert_eq!(sample().unwrap().loss_bps, Some(1923));
     }
 }

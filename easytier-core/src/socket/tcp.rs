@@ -10,6 +10,18 @@ pub type VirtualTcpReadHalf = Box<dyn AsyncRead + Unpin + Send + 'static>;
 pub type VirtualTcpWriteHalf = Box<dyn AsyncWrite + Unpin + Send + 'static>;
 pub type VirtualTcpSplit = (VirtualTcpReadHalf, VirtualTcpWriteHalf);
 
+/// Monotonic TCP segment counters read from the kernel for one connection.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TcpRetransmitCounters {
+    pub retransmitted_segments: u32,
+    pub sent_segments: u32,
+}
+
+/// Optional transport retransmission counter source for a TCP stream.
+pub trait TcpRetransmitStats: Send + Sync {
+    fn counters(&self) -> Option<TcpRetransmitCounters>;
+}
+
 /// A core-visible TCP stream endpoint.
 ///
 /// Implementations are runtime adapters over concrete TCP stream types. This
@@ -34,6 +46,12 @@ pub trait VirtualTcpSocket: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
     /// Optional host transport label retained in tunnel management metadata.
     fn transport_label(&self) -> Option<&str> {
+        None
+    }
+
+    /// Optional kernel retransmission counters. The returned handle stays
+    /// readable after `into_split` when the adapter duplicates its socket fd.
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
         None
     }
 }
