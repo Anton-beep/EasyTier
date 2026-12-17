@@ -154,7 +154,8 @@ impl TransportLossWindow {
         if self.entries.len() >= TRANSPORT_LOSS_WINDOW {
             self.entries.pop_front();
         }
-        self.entries.push_back((retransmitted_segments, sent_segments));
+        self.entries
+            .push_back((retransmitted_segments, sent_segments));
     }
 
     pub(crate) fn loss_bps(&self) -> Option<u32> {

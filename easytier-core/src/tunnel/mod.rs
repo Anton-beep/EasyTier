@@ -12,9 +12,7 @@ use std::{fmt::Debug, pin::Pin, sync::Arc};
 use futures::{Sink, Stream};
 
 use crate::{
-    foundation::time::error::Elapsed,
-    packet::ZCPacket,
-    proto::common::TunnelInfo,
+    foundation::time::error::Elapsed, packet::ZCPacket, proto::common::TunnelInfo,
     socket::tcp::TcpRetransmitStats,
 };
 

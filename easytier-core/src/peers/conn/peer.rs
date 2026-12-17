@@ -285,8 +285,7 @@ fn run_maintenance_tick(
         for entry in conns.iter() {
             let conn = entry.value();
             let degraded = conn.quality_sample().is_some_and(|sample| {
-                sample.has_tail_spike()
-                    || sample.loss_bps.is_some_and(|loss_bps| loss_bps > 0)
+                sample.has_tail_spike() || sample.loss_bps.is_some_and(|loss_bps| loss_bps > 0)
             });
             let recovering = recovering_ids.contains(&conn.get_conn_id());
             conn.fast_ping

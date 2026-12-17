@@ -7,11 +7,12 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use easytier_core::socket::tcp::TcpRetransmitCounters;
 use easytier_core::{
     socket::tcp::{
-        TcpBindOptions, TcpConnectOptions, TcpListenOptions, TcpListenPurpose,
-        TcpRetransmitCounters, TcpRetransmitStats, TcpSocketPurpose, VirtualTcpListener,
-        VirtualTcpSocket, VirtualTcpSplit,
+        TcpBindOptions, TcpConnectOptions, TcpListenOptions, TcpListenPurpose, TcpRetransmitStats,
+        TcpSocketPurpose, VirtualTcpListener, VirtualTcpSocket, VirtualTcpSplit,
     },
     tunnel::TunnelError,
 };
@@ -229,8 +230,8 @@ impl TcpRetransmitStats for LinuxTcpRetransmitStats {
         let covered = len as usize;
         let data_segs_end = std::mem::offset_of!(nix::libc::tcp_info, tcpi_data_segs_out)
             + std::mem::size_of::<u32>();
-        let segs_end = std::mem::offset_of!(nix::libc::tcp_info, tcpi_segs_out)
-            + std::mem::size_of::<u32>();
+        let segs_end =
+            std::mem::offset_of!(nix::libc::tcp_info, tcpi_segs_out) + std::mem::size_of::<u32>();
         let sent_segments = if covered >= data_segs_end {
             info.tcpi_data_segs_out
         } else if covered >= segs_end {
@@ -495,8 +496,6 @@ mod tests {
         writer.write_all(b"ping").await.unwrap();
         writer.flush().await.unwrap();
 
-        let _counters = stats
-            .counters()
-            .expect("stats remain readable after split");
+        let _counters = stats.counters().expect("stats remain readable after split");
     }
 }

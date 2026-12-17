@@ -19,7 +19,9 @@ use crate::{
     foundation::time::{Instant, Interval, interval, timeout},
     packet::{PacketType, ZCPacket},
     peers::{
-        conn::peer_conn_liveness::PeerConnLiveness, context::ArcPeerContext, error::Error,
+        conn::peer_conn_liveness::PeerConnLiveness,
+        context::ArcPeerContext,
+        error::Error,
         quality::{LinkSample, TransportLossWindow},
     },
     socket::tcp::{TcpRetransmitCounters, TcpRetransmitStats},
@@ -193,9 +195,7 @@ impl TransportLossTracker {
                     current
                         .retransmitted_segments
                         .wrapping_sub(previous.retransmitted_segments),
-                    current
-                        .sent_segments
-                        .wrapping_sub(previous.sent_segments),
+                    current.sent_segments.wrapping_sub(previous.sent_segments),
                 );
             }
             self.last = Some(current);
@@ -801,9 +801,9 @@ mod tests {
         let loss_window = WindowLatency::new(100);
         let loss_counter = AtomicU32::new(0);
         let published = |pinger: &mut PeerConnPinger,
-                             ret: &Result<PingResponse, Error>,
-                             loss_window: &WindowLatency,
-                             loss_counter: &AtomicU32| {
+                         ret: &Result<PingResponse, Error>,
+                         loss_window: &WindowLatency,
+                         loss_counter: &AtomicU32| {
             pinger.record_probe_result(ret, loss_window, loss_counter);
             quality_sample.load_full().map(|sample| *sample)
         };
@@ -912,11 +912,7 @@ mod tests {
 
         // Baseline counters; one attempt leaves probe loss unknown and no
         // transport delta has accumulated yet.
-        pinger.record_probe_result(
-            &Ok(PingResponse::Pong(10_000)),
-            &loss_window,
-            &loss_counter,
-        );
+        pinger.record_probe_result(&Ok(PingResponse::Pong(10_000)), &loss_window, &loss_counter);
         assert_eq!(
             sample(),
             Some(LinkSample {
@@ -963,11 +959,7 @@ mod tests {
         // the probe denominator grows to 26 attempts (1923 bps), while the
         // retained transport window stays available for the next read.
         fake.set(None);
-        pinger.record_probe_result(
-            &Ok(PingResponse::LivenessEcho),
-            &loss_window,
-            &loss_counter,
-        );
+        pinger.record_probe_result(&Ok(PingResponse::LivenessEcho), &loss_window, &loss_counter);
         assert_eq!(sample().unwrap().loss_bps, Some(1923));
     }
 }

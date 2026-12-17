@@ -46,7 +46,6 @@ use crate::{
     packet::{PacketType, ZCPacket},
     peers::conn::peer_session::{PeerSessionStore, SessionKey, UpsertResponderSessionReturn},
     peers::error::Error,
-    socket::tcp::TcpRetransmitStats,
     proto::{
         common::{SecureModeConfig, TunnelInfo},
         core_peer::peer::{PeerConnInfo, PeerConnStats},
@@ -55,6 +54,7 @@ use crate::{
             PeerConnSessionActionPb, PeerIdentityType, SecureAuthLevel,
         },
     },
+    socket::tcp::TcpRetransmitStats,
     tunnel::{
         Tunnel, TunnelError, ZCPacketStream,
         filter::{StatsRecorderTunnelFilter, TunnelFilter, TunnelFilterChain, TunnelWithFilter},
