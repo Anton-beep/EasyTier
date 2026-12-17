@@ -116,6 +116,7 @@ impl From<Vec<crate::api::instance::PeerInfo>> for PeerInfoForGlobalMap {
                 .conns
                 .iter()
                 .map(|conn| conn.stats.as_ref().unwrap().latency_us)
+                .filter(|latency_us| *latency_us > 0)
                 .min()
             else {
                 continue;
@@ -552,7 +553,7 @@ mod tests {
         // The scoring profile round-trips alongside the direct peers.
         let with_profile = PeerInfoForGlobalMap {
             quality_profile: Some(RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 2,
                 hop_penalty: 5,
             }),
@@ -563,10 +564,40 @@ mod tests {
         assert_eq!(
             decoded.quality_profile,
             Some(RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 2,
                 hop_penalty: 5,
             })
         );
+    }
+
+    #[cfg(feature = "api")]
+    #[test]
+    fn quality_wire_api_conversion_skips_unmeasured_latency() {
+        use crate::api::instance::{PeerConnInfo, PeerConnStats, PeerInfo};
+
+        let conn = |latency_us: u64| PeerConnInfo {
+            stats: Some(PeerConnStats {
+                latency_us,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let map: PeerInfoForGlobalMap = vec![
+            PeerInfo {
+                peer_id: 1,
+                conns: vec![conn(0)],
+                ..Default::default()
+            },
+            PeerInfo {
+                peer_id: 2,
+                conns: vec![conn(0), conn(306_000)],
+                ..Default::default()
+            },
+        ]
+        .into();
+
+        assert!(!map.direct_peers.contains_key(&1));
+        assert_eq!(map.direct_peers[&2].latency_ms, 306);
     }
 }

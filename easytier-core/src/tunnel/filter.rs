@@ -9,6 +9,7 @@ use futures::{Sink, SinkExt, Stream, StreamExt};
 use crate::{
     packet::ZCPacket,
     proto::common::TunnelInfo,
+    socket::tcp::TcpRetransmitStats,
     tunnel::{
         SinkError, SinkItem, StreamItem, Tunnel, ZCPacketSink, ZCPacketStream, stats::Throughput,
     },
@@ -218,6 +219,10 @@ where
             Box::pin(Self::wrap_stream(filter.clone(), stream)),
             Box::pin(Self::wrap_sink(filter, sink)),
         )
+    }
+
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+        self.inner.tcp_retransmit_stats()
     }
 }
 

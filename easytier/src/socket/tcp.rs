@@ -227,22 +227,26 @@ impl TcpRetransmitStats for LinuxTcpRetransmitStats {
         if result != 0 {
             return None;
         }
-        let covered = len as usize;
-        let data_segs_end = std::mem::offset_of!(nix::libc::tcp_info, tcpi_data_segs_out)
-            + std::mem::size_of::<u32>();
-        let segs_end =
-            std::mem::offset_of!(nix::libc::tcp_info, tcpi_segs_out) + std::mem::size_of::<u32>();
-        let sent_segments = if covered >= data_segs_end {
-            info.tcpi_data_segs_out
-        } else if covered >= segs_end {
-            info.tcpi_segs_out
-        } else {
-            return None;
-        };
+        let sent_segments = sent_segments_from_tcp_info_len(len as usize, &info)?;
         Some(TcpRetransmitCounters {
             retransmitted_segments: info.tcpi_total_retrans,
             sent_segments,
         })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sent_segments_from_tcp_info_len(covered: usize, info: &nix::libc::tcp_info) -> Option<u32> {
+    let data_segs_end =
+        std::mem::offset_of!(nix::libc::tcp_info, tcpi_data_segs_out) + std::mem::size_of::<u32>();
+    let segs_end =
+        std::mem::offset_of!(nix::libc::tcp_info, tcpi_segs_out) + std::mem::size_of::<u32>();
+    if covered >= data_segs_end {
+        Some(info.tcpi_data_segs_out)
+    } else if covered >= segs_end {
+        Some(info.tcpi_segs_out)
+    } else {
+        None
     }
 }
 
@@ -478,6 +482,28 @@ mod tests {
             native_reuse_addr(&TcpBindOptions::default()),
             native_reuse_addr_default()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tcp_info_short_structs_degrade_to_unknown() {
+        let mut info: nix::libc::tcp_info = unsafe { std::mem::zeroed() };
+        info.tcpi_segs_out = 24;
+        info.tcpi_data_segs_out = 42;
+        let segs_end =
+            std::mem::offset_of!(nix::libc::tcp_info, tcpi_segs_out) + std::mem::size_of::<u32>();
+        let data_segs_end = std::mem::offset_of!(nix::libc::tcp_info, tcpi_data_segs_out)
+            + std::mem::size_of::<u32>();
+
+        assert_eq!(
+            sent_segments_from_tcp_info_len(data_segs_end, &info),
+            Some(42)
+        );
+        assert_eq!(
+            sent_segments_from_tcp_info_len(data_segs_end - 1, &info),
+            Some(24)
+        );
+        assert_eq!(sent_segments_from_tcp_info_len(segs_end - 1, &info), None);
     }
 
     #[cfg(target_os = "linux")]

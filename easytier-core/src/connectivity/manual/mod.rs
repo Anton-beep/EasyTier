@@ -36,7 +36,7 @@ use crate::{
     proto::common::TunnelInfo,
     socket::{
         IpVersion, SocketContext,
-        tcp::{TcpBindOptions, TcpSocketPurpose, VirtualTcpSocketFactory},
+        tcp::{TcpBindOptions, TcpRetransmitStats, TcpSocketPurpose, VirtualTcpSocketFactory},
         udp::{UdpBindOptions, VirtualUdpSocketFactory},
     },
     tunnel::{SplitTunnel, Tunnel, TunnelError},
@@ -278,6 +278,10 @@ impl Tunnel for ResolvedManualTunnel {
 
     fn info(&self) -> Option<TunnelInfo> {
         Some(self.info.clone())
+    }
+
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+        self.inner.tcp_retransmit_stats()
     }
 }
 
@@ -1621,10 +1625,65 @@ mod tests {
         create_packet_recv_chan,
         test_support::NoopPeerContext,
     };
+    use crate::socket::tcp::{TcpRetransmitCounters, TcpRetransmitStats};
     use crate::socket::udp::UdpSessionProtocol;
-    use crate::tunnel::ring::create_ring_tunnel_pair;
+    use crate::tunnel::{
+        filter::{PacketRecorderTunnelFilter, TunnelWithFilter},
+        ring::create_ring_tunnel_pair,
+    };
 
     use super::*;
+
+    struct TestTransportStats;
+
+    impl TcpRetransmitStats for TestTransportStats {
+        fn counters(&self) -> Option<TcpRetransmitCounters> {
+            None
+        }
+    }
+
+    struct TestStatsTunnel {
+        stats: Option<Arc<dyn TcpRetransmitStats>>,
+    }
+
+    impl Tunnel for TestStatsTunnel {
+        fn split(&self) -> SplitTunnel {
+            panic!("split is not used by this test")
+        }
+
+        fn info(&self) -> Option<TunnelInfo> {
+            None
+        }
+
+        fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+            self.stats.clone()
+        }
+    }
+
+    #[test]
+    fn transport_stats_are_forwarded_through_tunnel_wrappers() {
+        let stats: Arc<dyn TcpRetransmitStats> = Arc::new(TestTransportStats);
+        let resolved = apply_resolved_endpoint_info(
+            Box::new(TestStatsTunnel {
+                stats: Some(stats.clone()),
+            }),
+            Url::parse("tcp://example.com:11010").unwrap(),
+            vec!["txt".to_owned()],
+        );
+        assert!(
+            resolved.tcp_retransmit_stats().is_some(),
+            "resolved manual tunnel must forward TCP stats"
+        );
+
+        let filtered = TunnelWithFilter::new(
+            Box::new(TestStatsTunnel { stats: Some(stats) }) as Box<dyn Tunnel>,
+            PacketRecorderTunnelFilter::new(),
+        );
+        assert!(
+            filtered.tcp_retransmit_stats().is_some(),
+            "filter tunnel must forward TCP stats"
+        );
+    }
 
     fn reserve_pending_connector(
         state: &Arc<ManualConnectorState>,

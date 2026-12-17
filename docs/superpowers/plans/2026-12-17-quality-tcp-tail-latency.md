@@ -16,7 +16,7 @@
 - Non-Linux / non-raw-TCP transports keep probe-loss behavior (`loss` from probes only); TCP stats unavailable must degrade to unknown, never zero.
 - Probe-loss warm-up stays at 20 attempts; transport loss has its own minimum of 20 sent segments and is unknown until then.
 - Tail window is 32 successful `Pong` samples; p95 is nearest-rank `ceil(0.95*n)`.
-- Tail spike / recovery probation: spike means p95 >= max(4 × average, 500 ms); displaced or spiked connections need 6 clean maintenance ticks before challenging.
+- Tail spike / recovery probation: spike means p95 >= max(4 × average, 500 ms); spiked connections need 6 clean maintenance ticks before challenging.
 - Never strand traffic: closure fallback and only-live-connection selection ignore probation.
 - Quality routing disabled keeps existing legacy behavior and adds no probes/reports.
 - Upstream-adopted change: unmeasured connections (`latency_us == 0`) are skipped in `direct_peer_info`; a peer with none measured is omitted until its first sample.

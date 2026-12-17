@@ -430,6 +430,38 @@ mod tests {
     }
 
     #[test]
+    fn tail_spike_from_real_window_needs_two_slow_samples() {
+        let latency = WindowLatency::new(QUALITY_RTT_WINDOW_SIZE);
+        let sample = || {
+            LinkSample::from_measurements(
+                latency.percentile_latency_us(95),
+                latency.get_latency_us::<u32>(),
+                (0, 0),
+                None,
+            )
+            .unwrap()
+        };
+
+        // 31 normal samples and one lone 3 s stall: nearest-rank p95 is still
+        // the largest normal sample, so neither score nor probation reacts.
+        for _ in 0..31 {
+            latency.record_latency(20_000);
+        }
+        latency.record_latency(3_000_000);
+        let lone = sample();
+        assert_eq!(lone.rtt_us, 20_000);
+        assert!(!lone.has_tail_spike());
+
+        // A second slow sample reaches p95 (30 normal + 2 slow in 32 samples),
+        // with the matching window average.
+        latency.record_latency(3_000_000);
+        let spiked = sample();
+        assert_eq!(spiked.rtt_us, 3_000_000);
+        assert_eq!(spiked.avg_rtt_us, 206_250);
+        assert!(spiked.has_tail_spike());
+    }
+
+    #[test]
     fn combined_loss_uses_max_of_probe_and_transport() {
         let sample = |attempts: (u32, u32), transport: Option<u32>| {
             LinkSample::from_measurements(Some(10_000), 10_000, attempts, transport)

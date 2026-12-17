@@ -1292,7 +1292,8 @@ mod tests {
                 .load(Ordering::Relaxed)
         };
 
-        set_quality_tail_sample(&peer, stalled, 3_000_000, 20_000, Some(0));
+        // Two 3 s samples in a 20 ms, 32-sample window: p95 3 s, average 206 ms.
+        set_quality_tail_sample(&peer, stalled, 3_000_000, 206_250, Some(0));
         peer.maintenance_tick();
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
         assert!(fast_ping(&peer, stalled));
@@ -1330,7 +1331,7 @@ mod tests {
         set_quality_sample(&peer, healthy, 50_000, Some(0));
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
 
-        set_quality_tail_sample(&peer, stalled, 3_000_000, 20_000, Some(0));
+        set_quality_tail_sample(&peer, stalled, 3_000_000, 206_250, Some(0));
         peer.maintenance_tick();
         peer.maintenance_tick();
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), healthy);
@@ -1349,9 +1350,10 @@ mod tests {
         let (sender, _receiver) = create_packet_recv_chan();
         let (a, _a_server) = add_connection(&peer, sender.clone(), None).await;
         let (b, _b_server) = add_connection(&peer, sender, None).await;
-        // Equal score 15: raw RTT breaks the tie before the connection UUID.
+        // Equal score 15 (both floor to 10 ms): raw RTT breaks the tie
+        // before the connection UUID.
         set_quality_sample(&peer, a, 10_500, Some(0));
-        set_quality_sample(&peer, b, 9_500, Some(71));
+        set_quality_sample(&peer, b, 10_001, Some(0));
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), b);
 
         // Equal score and raw RTT: the smaller UUID wins, stably across reads.
