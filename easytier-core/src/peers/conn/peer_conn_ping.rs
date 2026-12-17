@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -22,7 +22,7 @@ use crate::{
         conn::peer_conn_liveness::PeerConnLiveness,
         context::ArcPeerContext,
         error::Error,
-        quality::{LinkSample, TransportLossWindow},
+        quality::{LinkSample, QUALITY_RTT_TAIL_DIVISOR, STALL_PROBE_RTT_US, TransportLossWindow},
     },
     socket::tcp::{TcpRetransmitCounters, TcpRetransmitStats},
     tunnel::{
@@ -213,6 +213,7 @@ pub struct PeerConnPinger {
     latency_stats: Arc<WindowLatency>,
     rtt_tail_stats: Arc<WindowLatency>,
     transport_loss: TransportLossTracker,
+    stall_epoch: Option<Arc<AtomicU64>>,
     loss_rate_stats: Arc<AtomicU32>,
     quality_sample: Arc<ArcSwapOption<LinkSample>>,
     throughput_stats: Arc<Throughput>,
@@ -256,6 +257,7 @@ impl PeerConnPinger {
             latency_stats,
             rtt_tail_stats,
             transport_loss: TransportLossTracker::new(None),
+            stall_epoch: None,
             ctrl_sender,
             loss_rate_stats,
             quality_sample,
@@ -272,6 +274,11 @@ impl PeerConnPinger {
         stats: Option<Arc<dyn TcpRetransmitStats>>,
     ) -> Self {
         self.transport_loss = TransportLossTracker::new(stats);
+        self
+    }
+
+    pub(super) fn with_stall_epoch(mut self, stall_epoch: Option<Arc<AtomicU64>>) -> Self {
+        self.stall_epoch = stall_epoch;
         self
     }
 
@@ -357,6 +364,19 @@ impl PeerConnPinger {
         loss_window: &WindowLatency,
         loss_counter: &AtomicU32,
     ) -> f64 {
+        if let Some(epoch) = &self.stall_epoch {
+            let stalled = match ret {
+                Err(_) => true,
+                Ok(PingResponse::Pong(latency_us)) => {
+                    u64::try_from(*latency_us).unwrap_or(u64::MAX) >= STALL_PROBE_RTT_US
+                }
+                Ok(PingResponse::LivenessEcho) => false,
+            };
+            if stalled {
+                epoch.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         if let Ok(response) = ret {
             if let PingResponse::Pong(lat) = response {
                 self.latency_stats.record_latency(*lat as u32);
@@ -372,7 +392,8 @@ impl PeerConnPinger {
         // This task is the single recording task for these windows, so the
         // snapshots taken here form one coherent sample.
         let sample = LinkSample::from_measurements(
-            self.rtt_tail_stats.percentile_latency_us(95),
+            self.rtt_tail_stats
+                .slowest_average_latency_us(QUALITY_RTT_TAIL_DIVISOR),
             self.rtt_tail_stats.get_latency_us::<u32>(),
             loss_window.snapshot(),
             self.transport_loss.sample(),
@@ -922,12 +943,12 @@ mod tests {
             })
         );
 
-        // Ten one-percent deltas make transport loss 1000 bps before the
-        // 20-attempt probe-loss warm-up completes.
+        // Ten one-percent outgoing deltas convert to 19% round-trip loss
+        // before the 20-attempt probe-loss warm-up completes.
         for tick in 1..=10u32 {
             fake.set(Some(TcpRetransmitCounters {
-                retransmitted_segments: tick,
-                sent_segments: tick * 10,
+                retransmitted_segments: u64::from(tick),
+                sent_segments: u64::from(tick * 10),
             }));
             pinger.record_probe_result(
                 &Ok(PingResponse::LivenessEcho),
@@ -935,7 +956,7 @@ mod tests {
                 &loss_counter,
             );
         }
-        assert_eq!(sample().unwrap().loss_bps, Some(1000));
+        assert_eq!(sample().unwrap().loss_bps, Some(1900));
 
         // Five probe failures in 25 attempts are 2000 bps, which dominates
         // the transport estimate.
@@ -961,5 +982,61 @@ mod tests {
         fake.set(None);
         pinger.record_probe_result(&Ok(PingResponse::LivenessEcho), &loss_window, &loss_counter);
         assert_eq!(sample().unwrap().loss_bps, Some(1923));
+    }
+
+    #[tokio::test]
+    async fn reliable_probe_stalls_increment_stall_epoch_directly() {
+        let (local_tunnel, _remote_tunnel) = create_ring_tunnel_pair();
+        let tunnel = MpscTunnel::new(local_tunnel, None);
+        let (ctrl_sender, _) = broadcast::channel(16);
+        let stall_epoch = Arc::new(AtomicU64::new(0));
+        let mut pinger = PeerConnPinger::new(
+            1,
+            2,
+            tunnel.get_sink(),
+            ctrl_sender,
+            Arc::new(WindowLatency::new(15)),
+            Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(ArcSwapOption::empty()),
+            Arc::new(Throughput::new()),
+            Arc::new(NoopPeerContext::default()),
+            "test".to_owned(),
+            PeerConnLiveness::new(),
+            Duration::from_secs(32),
+        )
+        .with_stall_epoch(Some(stall_epoch.clone()));
+        let loss_window = WindowLatency::new(100);
+        let loss_counter = AtomicU32::new(0);
+
+        pinger.record_probe_result(&Ok(PingResponse::Pong(10_000)), &loss_window, &loss_counter);
+        assert_eq!(stall_epoch.load(Ordering::Relaxed), 0);
+
+        pinger.record_probe_result(
+            &Err(Error::WaitRespError("timeout".to_owned())),
+            &loss_window,
+            &loss_counter,
+        );
+        assert_eq!(stall_epoch.load(Ordering::Relaxed), 1);
+
+        pinger.record_probe_result(&Ok(PingResponse::LivenessEcho), &loss_window, &loss_counter);
+        assert_eq!(stall_epoch.load(Ordering::Relaxed), 1);
+
+        pinger.record_probe_result(
+            &Ok(PingResponse::Pong(STALL_PROBE_RTT_US as u128 - 1)),
+            &loss_window,
+            &loss_counter,
+        );
+        assert_eq!(stall_epoch.load(Ordering::Relaxed), 1);
+
+        pinger.record_probe_result(
+            &Ok(PingResponse::Pong(STALL_PROBE_RTT_US as u128)),
+            &loss_window,
+            &loss_counter,
+        );
+        assert_eq!(stall_epoch.load(Ordering::Relaxed), 2);
+
+        pinger.record_probe_result(&Ok(PingResponse::Pong(10_000)), &loss_window, &loss_counter);
+        assert_eq!(stall_epoch.load(Ordering::Relaxed), 2);
     }
 }

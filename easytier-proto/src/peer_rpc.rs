@@ -127,6 +127,7 @@ impl From<Vec<crate::api::instance::PeerInfo>> for PeerInfoForGlobalMap {
             let dp_info = DirectConnectedPeerInfo {
                 latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
                 quality_rtt_ms: None,
+                quality_avg_rtt_ms: None,
                 loss_rate_bps: None,
             };
 
@@ -541,19 +542,21 @@ mod tests {
         let measured_zero = DirectConnectedPeerInfo {
             latency_ms: 10,
             quality_rtt_ms: Some(25),
+            quality_avg_rtt_ms: Some(20),
             loss_rate_bps: Some(0),
         };
         let bytes = measured_zero.encode_to_vec();
         assert_ne!(bytes, legacy.encode_to_vec());
         let decoded = DirectConnectedPeerInfo::decode(bytes.as_slice()).expect("quality payload");
         assert_eq!(decoded.quality_rtt_ms, Some(25));
+        assert_eq!(decoded.quality_avg_rtt_ms, Some(20));
         assert_eq!(decoded.loss_rate_bps, Some(0));
         assert_ne!(decoded.loss_rate_bps, legacy.loss_rate_bps);
 
         // The scoring profile round-trips alongside the direct peers.
         let with_profile = PeerInfoForGlobalMap {
             quality_profile: Some(RoutingQualityProfile {
-                version: 2,
+                version: 1,
                 weight: 2,
                 hop_penalty: 5,
             }),
@@ -564,7 +567,7 @@ mod tests {
         assert_eq!(
             decoded.quality_profile,
             Some(RoutingQualityProfile {
-                version: 2,
+                version: 1,
                 weight: 2,
                 hop_penalty: 5,
             })

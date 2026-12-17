@@ -488,22 +488,24 @@ pub(crate) async fn direct_peer_info(peer_maps: &[Arc<PeerMap>]) -> PeerInfoForG
             continue;
         };
 
-        let (quality_rtt_ms, loss_rate_bps) = source_map
+        let (quality_rtt_ms, quality_avg_rtt_ms, loss_rate_bps) = source_map
             .and_then(|peer_map| peer_map.get_peer_by_id(peer))
             .and_then(|peer| peer.selected_quality())
             .map(|sample| {
                 (
                     Some(i32::try_from(sample.rtt_ms()).unwrap_or(i32::MAX)),
+                    Some(i32::try_from(sample.avg_rtt_ms()).unwrap_or(i32::MAX)),
                     sample.loss_bps,
                 )
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
 
         ret.direct_peers.insert(
             peer,
             DirectConnectedPeerInfo {
                 latency_ms: std::cmp::max(1, (min_lat as u32 / 1000) as i32),
                 quality_rtt_ms,
+                quality_avg_rtt_ms,
                 loss_rate_bps,
             },
         );

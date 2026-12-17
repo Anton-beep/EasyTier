@@ -1,8 +1,9 @@
 //! Quality-weighted edge observations and path costs.
 //!
-//! A quality edge score is `hop_penalty + p95_RTT_ms + loss_penalty` (see
-//! `QualityProfile::score`), where loss combines probe and transport
-//! estimates; points are not milliseconds or hops. Path costs are ordered
+//! A quality edge score is `hop_penalty + tail_RTT_ms + loss_penalty` (see
+//! `QualityProfile::score`), where tail_RTT is the slowest-decile average of
+//! recent pongs and loss combines probe and round-trip transport estimates;
+//! points are not milliseconds or hops. Path costs are ordered
 //! by `(avoid_count, total_points, hops, first_hop_id)` with saturating
 //! sums, and ordinary points are never encoded into the legacy avoidance
 //! sentinel.
@@ -154,6 +155,7 @@ pub(crate) fn evaluate_quality_domain(
 pub(crate) struct QualityEdgeObservation {
     pub points: u64,
     pub rtt_ms: u64,
+    pub avg_rtt_ms: u64,
     pub estimated_rtt: bool,
 }
 
@@ -161,6 +163,7 @@ fn estimated_observation(profile: QualityProfile) -> QualityEdgeObservation {
     QualityEdgeObservation {
         points: u64::from(profile.hop_penalty).saturating_add(ESTIMATED_RTT_MS),
         rtt_ms: ESTIMATED_RTT_MS,
+        avg_rtt_ms: ESTIMATED_RTT_MS,
         estimated_rtt: true,
     }
 }
@@ -169,16 +172,21 @@ fn estimated_observation(profile: QualityProfile) -> QualityEdgeObservation {
 /// millisecond export, and loss absent or within `0..=10_000` bps.
 /// Out-of-range values make the whole observation unavailable so a
 /// malformed remote report cannot manufacture a cheap route.
-fn usable_sample(info: &DirectConnectedPeerInfo) -> Option<(u32, Option<u32>)> {
+fn usable_sample(info: &DirectConnectedPeerInfo) -> Option<(u32, u32, Option<u32>)> {
     let rtt_ms = u32::try_from(info.quality_rtt_ms?)
         .ok()
         .filter(|rtt| *rtt > 0)?;
+    let avg_rtt_ms = info
+        .quality_avg_rtt_ms
+        .and_then(|avg| u32::try_from(avg).ok())
+        .filter(|avg| *avg > 0)
+        .unwrap_or(rtt_ms);
     let loss_bps = match info.loss_rate_bps {
         Some(loss) if loss <= 10_000 => Some(loss),
         Some(_) => return None,
         None => None,
     };
-    Some((rtt_ms, loss_bps))
+    Some((rtt_ms, avg_rtt_ms, loss_bps))
 }
 
 /// Edge lookup from the frozen snapshot: the source's directed sample
@@ -196,9 +204,10 @@ pub(crate) fn quality_edge_observation(
     let forward = map.get(&src).and_then(|row| row.direct_peers.get(&dst));
     if let Some(info) = forward {
         return match usable_sample(info) {
-            Some((rtt_ms, loss_bps)) => QualityEdgeObservation {
+            Some((rtt_ms, avg_rtt_ms, loss_bps)) => QualityEdgeObservation {
                 points: profile.score(rtt_ms, loss_bps),
                 rtt_ms: u64::from(rtt_ms),
+                avg_rtt_ms: u64::from(avg_rtt_ms),
                 estimated_rtt: false,
             },
             None => estimated_observation(profile),
@@ -206,9 +215,10 @@ pub(crate) fn quality_edge_observation(
     }
     let reverse = map.get(&dst).and_then(|row| row.direct_peers.get(&src));
     match reverse.and_then(usable_sample) {
-        Some((rtt_ms, Some(loss_bps))) => QualityEdgeObservation {
+        Some((rtt_ms, avg_rtt_ms, Some(loss_bps))) => QualityEdgeObservation {
             points: profile.score(rtt_ms, Some(loss_bps)),
             rtt_ms: u64::from(rtt_ms),
+            avg_rtt_ms: u64::from(avg_rtt_ms),
             estimated_rtt: false,
         },
         _ => estimated_observation(profile),
@@ -219,7 +229,7 @@ pub(crate) fn quality_edge_observation(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QualityEdge {
     pub points: u64,
-    pub rtt_ms: u64,
+    pub avg_rtt_ms: u64,
     pub estimated_rtt: bool,
     pub avoid_relay: bool,
     pub dst_peer_id: PeerId,
@@ -296,6 +306,7 @@ mod tests {
                         DirectConnectedPeerInfo {
                             latency_ms: rtt.unwrap_or(0),
                             quality_rtt_ms: rtt,
+                            quality_avg_rtt_ms: None,
                             loss_rate_bps: loss,
                         },
                     )
@@ -380,5 +391,20 @@ mod tests {
         let snap = snapshot(&[(1, row(&[(2, Some(10), Some(10_000))]))]);
         let o = obs(&snap, 1, 2);
         assert_eq!((o.points, o.rtt_ms, o.estimated_rtt), (20_015, 10, false));
+
+        // Path-latency display uses the reported average, while score still
+        // uses the tail RTT.
+        let mut display_row = row(&[(2, Some(10), Some(0))]);
+        display_row
+            .direct_peers
+            .get_mut(&2)
+            .unwrap()
+            .quality_avg_rtt_ms = Some(5);
+        let snap = snapshot(&[(1, display_row)]);
+        let o = obs(&snap, 1, 2);
+        assert_eq!(
+            (o.points, o.rtt_ms, o.avg_rtt_ms, o.estimated_rtt),
+            (15, 10, 5, false)
+        );
     }
 }

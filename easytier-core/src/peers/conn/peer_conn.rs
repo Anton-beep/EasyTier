@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -64,6 +64,16 @@ use crate::{
 };
 
 pub type PeerConnId = uuid::Uuid;
+
+fn reliable_probe_transport(tunnel_info: &Option<TunnelInfo>) -> bool {
+    let Some(info) = tunnel_info else {
+        return false;
+    };
+    let base = info.tunnel_type.rsplit('-').next().unwrap_or_default();
+    ["tcp", "ws", "wss", "quic"]
+        .iter()
+        .any(|transport| base.eq_ignore_ascii_case(transport))
+}
 
 const MAGIC: u32 = 0xd1e1a5e1;
 const VERSION: u32 = 1;
@@ -308,6 +318,7 @@ pub struct PeerConn {
 
     latency_stats: Arc<WindowLatency>,
     rtt_tail_stats: Arc<WindowLatency>,
+    stall_epoch: Arc<AtomicU64>,
     tcp_retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
     published_quality_sample: Arc<ArcSwapOption<LinkSample>>,
     /// Test-only frozen measurement injected at the probe boundary.
@@ -420,6 +431,7 @@ impl PeerConn {
 
             latency_stats: Arc::new(WindowLatency::new(15)),
             rtt_tail_stats: Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
+            stall_epoch: Arc::new(AtomicU64::new(0)),
             tcp_retransmit_stats,
             published_quality_sample: Arc::new(ArcSwapOption::empty()),
             #[cfg(test)]
@@ -1419,7 +1431,10 @@ impl PeerConn {
             self.liveness.clone(),
             self.max_ping_interval(),
         )
-        .with_tcp_retransmit_stats(self.tcp_retransmit_stats.clone());
+        .with_tcp_retransmit_stats(self.tcp_retransmit_stats.clone())
+        .with_stall_epoch(
+            reliable_probe_transport(&self.tunnel_info).then(|| self.stall_epoch.clone()),
+        );
         pingpong.fast_ping = self.fast_ping.clone();
 
         let close_event_notifier = self.close_event_notifier.clone();
@@ -1532,6 +1547,15 @@ impl PeerConn {
 
     /// Latest coherent probe sample published by the ping task, if this
     /// connection has measured an RTT. A new connection starts empty.
+    pub(crate) fn stall_epoch(&self) -> u64 {
+        self.stall_epoch.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_stall_for_test(&self) {
+        self.stall_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn quality_sample(&self) -> Option<LinkSample> {
         #[cfg(test)]
         if let Some(sample) = self.quality_sample_override_for_test.load_full() {
@@ -1550,7 +1574,8 @@ impl PeerConn {
         // Test-only injection has no running probe window, so publish the
         // injected RTT with loss unknown rather than measured zero.
         let sample = LinkSample::from_measurements(
-            self.rtt_tail_stats.percentile_latency_us(95),
+            self.rtt_tail_stats
+                .slowest_average_latency_us(crate::peers::quality::QUALITY_RTT_TAIL_DIVISOR),
             self.rtt_tail_stats.get_latency_us::<u32>(),
             (0, 0),
             None,
@@ -1950,6 +1975,31 @@ mod tests {
             );
             assert_eq!(conn.is_attached(), origin == PeerConnectionOrigin::Attached);
         }
+    }
+
+    #[test]
+    fn reliable_probe_transport_matches_reliable_tunnel_types() {
+        for (tunnel_type, expected) in [
+            ("tcp", true),
+            ("txt-tcp", true),
+            ("ws", true),
+            ("wss", true),
+            ("quic", true),
+            ("udp", false),
+            ("ring", false),
+            ("", false),
+        ] {
+            let info = Some(TunnelInfo {
+                tunnel_type: tunnel_type.to_owned(),
+                ..Default::default()
+            });
+            assert_eq!(
+                reliable_probe_transport(&info),
+                expected,
+                "tunnel_type={tunnel_type:?}"
+            );
+        }
+        assert!(!reliable_probe_transport(&None));
     }
 
     #[tokio::test]

@@ -215,6 +215,7 @@ pub(crate) async fn upgrade_accepted<S>(
 where
     S: VirtualTcpSocket,
 {
+    let retransmit_stats = stream.tcp_retransmit_stats();
     let peer_addr = stream.peer_addr()?;
     let mut remote_url = socket_url(local_url.scheme(), peer_addr);
     let stream = if is_wss(&local_url)? {
@@ -271,11 +272,14 @@ where
         remote_addr: Some(remote_url.clone()),
         resolved_remote_addr: Some(remote_url),
     };
-    Ok(Box::new(TunnelWrapper::new(
-        read.filter_map(map_from_ws_message),
-        WebSocketPacketSink::new(write),
-        Some(info),
-    )))
+    Ok(Box::new(
+        TunnelWrapper::new(
+            read.filter_map(map_from_ws_message),
+            WebSocketPacketSink::new(write),
+            Some(info),
+        )
+        .with_retransmit_stats(retransmit_stats),
+    ))
 }
 
 fn socket_url(scheme: &str, addr: SocketAddr) -> url::Url {
@@ -371,6 +375,7 @@ pub(crate) async fn upgrade_connected<S>(
 where
     S: VirtualTcpSocket,
 {
+    let retransmit_stats = stream.tcp_retransmit_stats();
     let is_wss = is_wss(&remote_url)?;
     let local_addr = stream.local_addr()?;
     let resolved_remote_addr = stream.peer_addr()?;
@@ -403,11 +408,14 @@ where
 
     let (client, _) = client.connect_on(stream).await.map_err(websocket_error)?;
     let (write, read) = client.split();
-    Ok(Box::new(TunnelWrapper::new(
-        read.filter_map(map_from_ws_message),
-        WebSocketPacketSink::new(write),
-        Some(info),
-    )))
+    Ok(Box::new(
+        TunnelWrapper::new(
+            read.filter_map(map_from_ws_message),
+            WebSocketPacketSink::new(write),
+            Some(info),
+        )
+        .with_retransmit_stats(retransmit_stats),
+    ))
 }
 
 #[cfg(test)]

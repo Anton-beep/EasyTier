@@ -10,13 +10,15 @@
 
 **Spec:** Chat-approved design plus this plan. Upstream audit: upstream has no quality routing, `TCP_INFO`, or p95 scoring; adopt only its unmeasured-latency reporting fix (`6487a5e4`).
 
+> **Follow-up fixes (current implementation):** Kept profile version at 1 for partial rollout; scored RTT is now the slowest-decile mean over 100 pongs; reliable transports start recovery probation directly on a probe timeout or >=500 ms probe; TCP/WS/WSS/QUIC share existing sockets for stats (no dup fd); transport loss converts one-way resend ratio to round-trip loss; recovering links can win when the incumbent is recovering or far worse; stalled active flows rebind; path_latency display uses the reported average RTT while scoring uses the tail RTT.
+
 ## Global Constraints
 
 - Defaults, flags, CLI flags and score formula stay unchanged: `score = hop_penalty + rtt_ms + round_half_up(weight * loss_bps² / 10000)`.
 - Non-Linux / non-raw-TCP transports keep probe-loss behavior (`loss` from probes only); TCP stats unavailable must degrade to unknown, never zero.
 - Probe-loss warm-up stays at 20 attempts; transport loss has its own minimum of 20 sent segments and is unknown until then.
-- Tail window is 32 successful `Pong` samples; p95 is nearest-rank `ceil(0.95*n)`.
-- Tail spike / recovery probation: spike means p95 >= max(4 × average, 500 ms); spiked connections need 6 clean maintenance ticks before challenging.
+- Tail window is 100 successful `Pong` samples; scored RTT is the mean of the slowest 10% (10 samples).
+- Recovery probation starts directly on a reliable-transport probe timeout or `>=500 ms` probe; spiked connections need 6 clean maintenance ticks before challenging.
 - Never strand traffic: closure fallback and only-live-connection selection ignore probation.
 - Quality routing disabled keeps existing legacy behavior and adds no probes/reports.
 - Upstream-adopted change: unmeasured connections (`latency_us == 0`) are skipped in `direct_peer_info`; a peer with none measured is omitted until its first sample.

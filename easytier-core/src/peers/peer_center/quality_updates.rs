@@ -80,6 +80,7 @@ impl ReportState {
         let availability_changed = row.direct_peers.iter().any(|(peer, info)| {
             ack_row.direct_peers.get(peer).is_some_and(|ack_info| {
                 ack_info.quality_rtt_ms.is_some() != info.quality_rtt_ms.is_some()
+                    || ack_info.quality_avg_rtt_ms.is_some() != info.quality_avg_rtt_ms.is_some()
                     || ack_info.loss_rate_bps.is_some() != info.loss_rate_bps.is_some()
             })
         });
@@ -376,6 +377,7 @@ mod tests {
                         DirectConnectedPeerInfo {
                             latency_ms: latency,
                             quality_rtt_ms: rtt,
+                            quality_avg_rtt_ms: None,
                             loss_rate_bps: loss,
                         },
                     )

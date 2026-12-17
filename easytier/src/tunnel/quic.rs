@@ -9,7 +9,10 @@ use easytier_core::{
         protocol::{ServerProtocolAdmission, ServerTunnelAcceptor},
         transport::ConnectedUdpSession,
     },
-    socket::udp::UdpSession,
+    socket::{
+        tcp::{TcpRetransmitCounters, TcpRetransmitStats},
+        udp::UdpSession,
+    },
     tunnel::{
         Tunnel, TunnelError,
         framed::{FramedReader, FramedWriter},
@@ -441,6 +444,21 @@ struct ConnWrapper {
     _endpoint: Endpoint,
 }
 
+struct QuicRetransmitStats {
+    connection: std::sync::Weak<ConnWrapper>,
+}
+
+impl TcpRetransmitStats for QuicRetransmitStats {
+    fn counters(&self) -> Option<TcpRetransmitCounters> {
+        let connection = self.connection.upgrade()?;
+        let path = connection.conn.stats().path;
+        Some(TcpRetransmitCounters {
+            retransmitted_segments: path.lost_packets,
+            sent_segments: path.sent_packets,
+        })
+    }
+}
+
 impl Drop for ConnWrapper {
     fn drop(&mut self) {
         self.conn.close(0u32.into(), b"done");
@@ -470,6 +488,10 @@ pub(crate) async fn upgrade_connected(
         conn: connection,
         _endpoint: endpoint,
     });
+    let retransmit_stats: Option<Arc<dyn TcpRetransmitStats>> =
+        Some(Arc::new(QuicRetransmitStats {
+            connection: Arc::downgrade(&connection),
+        }));
     let info = TunnelInfo {
         tunnel_type: "quic".to_owned(),
         local_addr: Some(super::build_url_from_socket_addr(&local_addr.to_string(), "quic").into()),
@@ -478,11 +500,14 @@ pub(crate) async fn upgrade_connected(
             super::build_url_from_socket_addr(&resolved_remote_addr.to_string(), "quic").into(),
         ),
     };
-    Ok(Box::new(TunnelWrapper::new(
-        FramedReader::new_with_associate_data(read, 4500, Some(Box::new(connection.clone()))),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
-        Some(info),
-    )))
+    Ok(Box::new(
+        TunnelWrapper::new(
+            FramedReader::new_with_associate_data(read, 4500, Some(Box::new(connection.clone()))),
+            FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+            Some(info),
+        )
+        .with_retransmit_stats(retransmit_stats),
+    ))
 }
 
 struct PendingQuicSessionTunnel {
@@ -516,6 +541,10 @@ async fn finish_quic_session_tunnel(
         conn: connection,
         _endpoint: endpoint,
     });
+    let retransmit_stats: Option<Arc<dyn TcpRetransmitStats>> =
+        Some(Arc::new(QuicRetransmitStats {
+            connection: Arc::downgrade(&connection),
+        }));
     let remote_url = super::build_url_from_socket_addr(&remote_addr.to_string(), "quic");
     let info = TunnelInfo {
         tunnel_type: "quic".to_owned(),
@@ -523,11 +552,14 @@ async fn finish_quic_session_tunnel(
         remote_addr: Some(remote_url.clone().into()),
         resolved_remote_addr: Some(remote_url.into()),
     };
-    Ok(Box::new(TunnelWrapper::new(
-        FramedReader::new_with_associate_data(read, 2000, Some(Box::new(connection.clone()))),
-        FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
-        Some(info),
-    )))
+    Ok(Box::new(
+        TunnelWrapper::new(
+            FramedReader::new_with_associate_data(read, 2000, Some(Box::new(connection.clone()))),
+            FramedWriter::new_with_associate_data(write, Some(Box::new(connection))),
+            Some(info),
+        )
+        .with_retransmit_stats(retransmit_stats),
+    ))
 }
 
 async fn run_quic_accepted_session(

@@ -97,6 +97,7 @@ impl PeerCenterServer {
                 dst_peer_id.hash(&mut hasher);
                 peer_info.latency_ms.hash(&mut hasher);
                 peer_info.quality_rtt_ms.hash(&mut hasher);
+                peer_info.quality_avg_rtt_ms.hash(&mut hasher);
                 peer_info.loss_rate_bps.hash(&mut hasher);
             }
         }
@@ -436,6 +437,7 @@ mod tests {
                 DirectConnectedPeerInfo {
                     latency_ms: 10,
                     quality_rtt_ms,
+                    quality_avg_rtt_ms: None,
                     loss_rate_bps,
                 },
             );

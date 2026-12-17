@@ -13,11 +13,12 @@ pub type VirtualTcpSplit = (VirtualTcpReadHalf, VirtualTcpWriteHalf);
 /// Monotonic TCP segment counters read from the kernel for one connection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TcpRetransmitCounters {
-    pub retransmitted_segments: u32,
-    pub sent_segments: u32,
+    pub retransmitted_segments: u64,
+    pub sent_segments: u64,
 }
 
-/// Optional transport retransmission counter source for a TCP stream.
+/// Optional retransmission counter source for a reliable transport (raw TCP,
+/// WS/WSS over TCP, or QUIC). Unknown/unavailable reads return `None`.
 pub trait TcpRetransmitStats: Send + Sync {
     fn counters(&self) -> Option<TcpRetransmitCounters>;
 }

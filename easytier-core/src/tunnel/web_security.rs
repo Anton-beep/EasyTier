@@ -7,6 +7,7 @@ use crate::{
     foundation::time::{Duration, timeout},
     packet::{PacketType, ZCPacket, ZCPacketType},
     proto::common::TunnelInfo,
+    socket::tcp::TcpRetransmitStats,
     tunnel::{
         SplitTunnel, StreamItem, Tunnel, TunnelError, ZCPacketSink, ZCPacketStream,
         filter::{TunnelFilter, TunnelWithFilter},
@@ -26,6 +27,7 @@ const WEB_SECURE_ACCEPT_TIMEOUT: Duration = WEB_SECURE_HANDSHAKE_TIMEOUT;
 struct RawSplitTunnel {
     info: Option<TunnelInfo>,
     split: Mutex<Option<SplitTunnel>>,
+    retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
 }
 
 impl RawSplitTunnel {
@@ -33,10 +35,12 @@ impl RawSplitTunnel {
         info: Option<TunnelInfo>,
         stream: std::pin::Pin<Box<dyn ZCPacketStream>>,
         sink: std::pin::Pin<Box<dyn ZCPacketSink>>,
+        retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
     ) -> Self {
         Self {
             info,
             split: Mutex::new(Some((stream, sink))),
+            retransmit_stats,
         }
     }
 }
@@ -52,6 +56,10 @@ impl Tunnel for RawSplitTunnel {
 
     fn info(&self) -> Option<TunnelInfo> {
         self.info.clone()
+    }
+
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+        self.retransmit_stats.clone()
     }
 }
 
@@ -185,10 +193,11 @@ fn wrap_secure_tunnel(
     info: Option<TunnelInfo>,
     stream: std::pin::Pin<Box<dyn ZCPacketStream>>,
     sink: std::pin::Pin<Box<dyn ZCPacketSink>>,
+    retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
     session: Arc<SecureDatagramSession>,
     role: SecureTunnelRole,
 ) -> Box<dyn Tunnel> {
-    let raw = RawSplitTunnel::new(info, stream, sink);
+    let raw = RawSplitTunnel::new(info, stream, sink, retransmit_stats);
     Box::new(TunnelWithFilter::new(
         raw,
         SecureDatagramTunnelFilter { session, role },
@@ -200,6 +209,7 @@ pub async fn upgrade_client_tunnel(
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
     let web_cipher_algorithm = web_secure_cipher_algorithm()?;
     let info = tunnel.info();
+    let retransmit_stats = tunnel.tcp_retransmit_stats();
     let (mut stream, mut sink) = tunnel.split();
 
     let params: NoiseParams = NOISE_PATTERN
@@ -243,6 +253,7 @@ pub async fn upgrade_client_tunnel(
         info,
         stream,
         sink,
+        retransmit_stats,
         new_web_secure_session(root_key_buf, web_cipher_algorithm),
         SecureTunnelRole::Initiator,
     ))
@@ -252,6 +263,7 @@ pub async fn accept_or_upgrade_server_tunnel(
     tunnel: Box<dyn Tunnel>,
 ) -> Result<(Box<dyn Tunnel>, bool), TunnelError> {
     let info = tunnel.info();
+    let retransmit_stats = tunnel.tcp_retransmit_stats();
     let (stream, sink) = tunnel.split();
     let mut stream = stream;
     let mut sink = sink;
@@ -262,7 +274,12 @@ pub async fn accept_or_upgrade_server_tunnel(
         Ok(None) => return Err(TunnelError::Shutdown),
         Err(_) => {
             return Ok((
-                Box::new(RawSplitTunnel::new(info, stream, sink)) as Box<dyn Tunnel>,
+                Box::new(RawSplitTunnel::new(
+                    info,
+                    stream,
+                    sink,
+                    retransmit_stats.clone(),
+                )) as Box<dyn Tunnel>,
                 false,
             ));
         }
@@ -271,7 +288,12 @@ pub async fn accept_or_upgrade_server_tunnel(
     let Some(msg1_cipher) = decode_noise_payload(first_payload) else {
         let stream = Box::pin(futures::stream::once(async move { Ok(first_packet) }).chain(stream));
         return Ok((
-            Box::new(RawSplitTunnel::new(info, stream, sink)) as Box<dyn Tunnel>,
+            Box::new(RawSplitTunnel::new(
+                info,
+                stream,
+                sink,
+                retransmit_stats.clone(),
+            )) as Box<dyn Tunnel>,
             false,
         ));
     };
@@ -306,6 +328,7 @@ pub async fn accept_or_upgrade_server_tunnel(
             info,
             stream,
             sink,
+            retransmit_stats,
             new_web_secure_session(root_key, web_cipher_algorithm),
             SecureTunnelRole::Responder,
         ),

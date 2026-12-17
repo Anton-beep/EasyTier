@@ -459,7 +459,7 @@ impl OspfRouteTable {
                     *dst_idx,
                     QualityEdge {
                         points: obs.points,
-                        rtt_ms: obs.rtt_ms,
+                        avg_rtt_ms: obs.avg_rtt_ms,
                         estimated_rtt: obs.estimated_rtt,
                         avoid_relay,
                         dst_peer_id: *dst,
@@ -575,7 +575,7 @@ impl OspfRouteTable {
                 let Some(edge) = graph.edges(pred).find(|e| e.target() == cur) else {
                     break;
                 };
-                rtt_ms = rtt_ms.saturating_add(edge.weight().rtt_ms);
+                rtt_ms = rtt_ms.saturating_add(edge.weight().avg_rtt_ms);
                 estimated_rtt |= edge.weight().estimated_rtt;
                 cur = pred;
             }
@@ -6988,6 +6988,7 @@ mod tests {
                         DirectConnectedPeerInfo {
                             latency_ms: latency,
                             quality_rtt_ms: rtt,
+                            quality_avg_rtt_ms: None,
                             loss_rate_bps: loss,
                         },
                     )
@@ -7984,7 +7985,7 @@ mod tests {
         // path_latency.
         let edge = |dst_peer_id: PeerId, points: u64, rtt_ms: u64| QualityEdge {
             points,
-            rtt_ms,
+            avg_rtt_ms: rtt_ms,
             estimated_rtt: false,
             avoid_relay: false,
             dst_peer_id,

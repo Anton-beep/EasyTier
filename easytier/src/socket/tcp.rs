@@ -1,6 +1,8 @@
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex as StdMutex, Weak};
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Shutdown, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -31,7 +33,7 @@ use crate::{
 };
 
 enum RuntimeTcpSocketInner {
-    Tcp(TcpStream),
+    Tcp(Arc<TcpStream>),
     #[cfg(unix)]
     Unix(UnixStream),
     #[cfg(feature = "faketcp")]
@@ -48,7 +50,7 @@ impl RuntimeTcpSocket {
             tracing::warn!(?error, "set_nodelay failed for tcp stream");
         }
         Self {
-            inner: RuntimeTcpSocketInner::Tcp(stream),
+            inner: RuntimeTcpSocketInner::Tcp(Arc::new(stream)),
         }
     }
 
@@ -81,7 +83,7 @@ impl AsyncRead for RuntimeTcpSocket {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match &mut self.inner {
-            RuntimeTcpSocketInner::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            RuntimeTcpSocketInner::Tcp(stream) => poll_shared_read(stream, cx, buf),
             #[cfg(unix)]
             RuntimeTcpSocketInner::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
             #[cfg(feature = "faketcp")]
@@ -97,7 +99,7 @@ impl AsyncWrite for RuntimeTcpSocket {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         match &mut self.inner {
-            RuntimeTcpSocketInner::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            RuntimeTcpSocketInner::Tcp(stream) => poll_shared_write(stream, cx, buf),
             #[cfg(unix)]
             RuntimeTcpSocketInner::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
             #[cfg(feature = "faketcp")]
@@ -107,7 +109,7 @@ impl AsyncWrite for RuntimeTcpSocket {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.inner {
-            RuntimeTcpSocketInner::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            RuntimeTcpSocketInner::Tcp(_) => Poll::Ready(Ok(())),
             #[cfg(unix)]
             RuntimeTcpSocketInner::Unix(stream) => Pin::new(stream).poll_flush(cx),
             #[cfg(feature = "faketcp")]
@@ -117,7 +119,7 @@ impl AsyncWrite for RuntimeTcpSocket {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.inner {
-            RuntimeTcpSocketInner::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            RuntimeTcpSocketInner::Tcp(stream) => Poll::Ready(shutdown_tcp_write(stream.as_ref())),
             #[cfg(unix)]
             RuntimeTcpSocketInner::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
             #[cfg(feature = "faketcp")]
@@ -130,7 +132,13 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
     fn into_split(self) -> VirtualTcpSplit {
         match self.inner {
             RuntimeTcpSocketInner::Tcp(stream) => {
-                let (reader, writer) = stream.into_split();
+                let reader = SharedTcpReadHalf {
+                    stream: stream.clone(),
+                };
+                let writer = SharedTcpWriteHalf {
+                    stream,
+                    shutdown_on_drop: true,
+                };
                 (Box::new(reader), Box::new(writer))
             }
             #[cfg(unix)]
@@ -185,27 +193,151 @@ impl VirtualTcpSocket for RuntimeTcpSocket {
     fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
         #[cfg(target_os = "linux")]
         if let RuntimeTcpSocketInner::Tcp(stream) = &self.inner {
-            return linux_tcp_retransmit_stats(stream);
+            // Weak: the stats handle must not keep the socket alive after both
+            // stream halves are dropped.
+            return Some(Arc::new(LinuxTcpRetransmitStats {
+                stream: Arc::downgrade(stream),
+                state: StdMutex::default(),
+            }));
         }
         None
     }
 }
 
-#[cfg(target_os = "linux")]
-struct LinuxTcpRetransmitStats {
-    fd: std::os::fd::OwnedFd,
+fn poll_shared_read(
+    stream: &TcpStream,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    if buf.remaining() == 0 {
+        return Poll::Ready(Ok(()));
+    }
+    loop {
+        match stream.poll_read_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {}
+        }
+        let slice = buf.initialize_unfilled();
+        match stream.try_read(slice) {
+            Ok(0) => return Poll::Ready(Ok(())),
+            Ok(read) => {
+                buf.advance(read);
+                return Poll::Ready(Ok(()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Poll::Ready(Err(error)),
+        }
+    }
+}
+
+fn poll_shared_write(
+    stream: &TcpStream,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    loop {
+        match stream.poll_write_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {}
+        }
+        match stream.try_write(buf) {
+            Ok(written) => return Poll::Ready(Ok(written)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Poll::Ready(Err(error)),
+        }
+    }
+}
+
+fn shutdown_tcp_write(stream: &TcpStream) -> io::Result<()> {
+    SockRef::from(stream).shutdown(Shutdown::Write)
+}
+
+struct SharedTcpReadHalf {
+    stream: Arc<TcpStream>,
+}
+
+impl AsyncRead for SharedTcpReadHalf {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        poll_shared_read(&self.stream, cx, buf)
+    }
+}
+
+struct SharedTcpWriteHalf {
+    stream: Arc<TcpStream>,
+    shutdown_on_drop: bool,
+}
+
+impl AsyncWrite for SharedTcpWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        poll_shared_write(&self.stream, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            match self.stream.poll_write_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+            match self.stream.try_write_vectored(bufs) {
+                Ok(written) => return Poll::Ready(Ok(written)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = shutdown_tcp_write(&self.stream);
+        if result.is_ok() {
+            self.shutdown_on_drop = false;
+        }
+        Poll::Ready(result)
+    }
+}
+
+impl Drop for SharedTcpWriteHalf {
+    fn drop(&mut self) {
+        if self.shutdown_on_drop {
+            let _ = shutdown_tcp_write(&self.stream);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_tcp_retransmit_stats(stream: &TcpStream) -> Option<Arc<dyn TcpRetransmitStats>> {
-    use std::os::fd::{AsRawFd, FromRawFd};
+struct LinuxTcpRetransmitStats {
+    stream: Weak<TcpStream>,
+    state: StdMutex<LinuxTcpRetransmitState>,
+}
 
-    let fd = unsafe { nix::libc::fcntl(stream.as_raw_fd(), nix::libc::F_DUPFD_CLOEXEC, 0) };
-    if fd < 0 {
-        return None;
-    }
-    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    Some(Arc::new(LinuxTcpRetransmitStats { fd }))
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxTcpRetransmitState {
+    last: Option<(u32, u32)>,
+    total_retransmitted: u64,
+    total_sent: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -213,11 +345,12 @@ impl TcpRetransmitStats for LinuxTcpRetransmitStats {
     fn counters(&self) -> Option<TcpRetransmitCounters> {
         use std::os::fd::AsRawFd;
 
+        let stream = self.stream.upgrade()?;
         let mut info: nix::libc::tcp_info = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<nix::libc::tcp_info>() as nix::libc::socklen_t;
         let result = unsafe {
             nix::libc::getsockopt(
-                self.fd.as_raw_fd(),
+                stream.as_raw_fd(),
                 nix::libc::IPPROTO_TCP,
                 nix::libc::TCP_INFO,
                 &mut info as *mut _ as *mut nix::libc::c_void,
@@ -228,9 +361,23 @@ impl TcpRetransmitStats for LinuxTcpRetransmitStats {
             return None;
         }
         let sent_segments = sent_segments_from_tcp_info_len(len as usize, &info)?;
+        let raw = (info.tcpi_total_retrans, sent_segments);
+        let mut state = self.state.lock().ok()?;
+        if let Some((last_retrans, last_sent)) = state.last {
+            state.total_retransmitted = state
+                .total_retransmitted
+                .wrapping_add(u64::from(raw.0.wrapping_sub(last_retrans)));
+            state.total_sent = state
+                .total_sent
+                .wrapping_add(u64::from(raw.1.wrapping_sub(last_sent)));
+        } else {
+            state.total_retransmitted = u64::from(raw.0);
+            state.total_sent = u64::from(raw.1);
+        }
+        state.last = Some(raw);
         Some(TcpRetransmitCounters {
-            retransmitted_segments: info.tcpi_total_retrans,
-            sent_segments,
+            retransmitted_segments: state.total_retransmitted,
+            sent_segments: state.total_sent,
         })
     }
 }
@@ -523,5 +670,33 @@ mod tests {
         writer.flush().await.unwrap();
 
         let _counters = stats.counters().expect("stats remain readable after split");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_stats_handle_does_not_keep_socket_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let client = RuntimeTcpSocket::new(client.unwrap());
+        let mut server = accepted.unwrap().0;
+        let stats = client
+            .tcp_retransmit_stats()
+            .expect("Linux TCP socket exposes TCP_INFO stats");
+
+        let (reader, writer) = client.into_split();
+        drop(reader);
+        drop(writer);
+
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), server.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read, 0, "server must see EOF once both halves drop");
+        assert!(
+            stats.counters().is_none(),
+            "weak stats handle cannot read a closed socket"
+        );
     }
 }

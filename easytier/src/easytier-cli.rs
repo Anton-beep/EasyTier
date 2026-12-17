@@ -1222,7 +1222,7 @@ mod tests {
                 ..direct.clone()
             }],
             quality_profile: Some(PeerCenterQualityProfileData {
-                version: 2,
+                version: 1,
                 weight: 2,
                 hop_penalty: 5,
             }),
@@ -1640,7 +1640,7 @@ struct PeerCenterDirectPeerData {
     hostname: String,
     ipv4: String,
     // Legacy cross-connection minimum RTT (ms); the selected link's
-    // scored p95 RTT below is a different sample and must not be conflated.
+    // scored tail RTT below is a different sample and must not be conflated.
     latency_ms: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     quality_rtt_ms: Option<i32>,

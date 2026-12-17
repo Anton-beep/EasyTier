@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use crate::proto::common::TunnelInfo;
+use crate::{proto::common::TunnelInfo, socket::tcp::TcpRetransmitStats};
 
 use super::{Tunnel, ZCPacketSink, ZCPacketStream};
 
@@ -12,6 +12,7 @@ pub struct TunnelWrapper<R, W> {
     reader: Arc<Mutex<Option<R>>>,
     writer: Arc<Mutex<Option<W>>>,
     info: Option<TunnelInfo>,
+    retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
     _associate_data: Option<Box<dyn Any + Send + 'static>>,
 }
 
@@ -30,8 +31,14 @@ impl<R, W> TunnelWrapper<R, W> {
             reader: Arc::new(Mutex::new(Some(reader))),
             writer: Arc::new(Mutex::new(Some(writer))),
             info,
+            retransmit_stats: None,
             _associate_data: associate_data,
         }
+    }
+
+    pub fn with_retransmit_stats(mut self, stats: Option<Arc<dyn TcpRetransmitStats>>) -> Self {
+        self.retransmit_stats = stats;
+        self
     }
 }
 
@@ -48,5 +55,82 @@ where
 
     fn info(&self) -> Option<TunnelInfo> {
         self.info.clone()
+    }
+
+    fn tcp_retransmit_stats(&self) -> Option<Arc<dyn TcpRetransmitStats>> {
+        self.retransmit_stats.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll};
+
+    use futures::Sink;
+
+    use super::*;
+    use crate::{
+        packet::ZCPacket,
+        socket::tcp::TcpRetransmitCounters,
+        tunnel::{StreamItem, TunnelError},
+    };
+
+    struct NeverStream;
+
+    impl futures::Stream for NeverStream {
+        type Item = StreamItem;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(None)
+        }
+    }
+
+    struct NullSink;
+
+    impl Sink<ZCPacket> for NullSink {
+        type Error = TunnelError;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: ZCPacket) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct DummyStats;
+
+    impl TcpRetransmitStats for DummyStats {
+        fn counters(&self) -> Option<TcpRetransmitCounters> {
+            None
+        }
+    }
+
+    #[test]
+    fn wrapper_forwards_transport_stats() {
+        let without = TunnelWrapper::new(NeverStream, NullSink, None);
+        assert!(without.tcp_retransmit_stats().is_none());
+
+        let with = TunnelWrapper::new(NeverStream, NullSink, None)
+            .with_retransmit_stats(Some(Arc::new(DummyStats)));
+        assert!(with.tcp_retransmit_stats().is_some());
     }
 }

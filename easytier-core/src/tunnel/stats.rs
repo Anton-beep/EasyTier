@@ -75,10 +75,11 @@ impl WindowLatency {
         }
     }
 
-    /// Nearest-rank percentile over the recorded window. Returns `None` when
-    /// the window has no samples; the single writer may wrap concurrently, so
-    /// values are an approximate snapshot like the other relaxed readers.
-    pub fn percentile_latency_us(&self, percentile: u8) -> Option<u32> {
+    /// Average of the slowest `1 / divisor` of the recorded window. Returns
+    /// `None` when the window has no samples; the single writer may wrap
+    /// concurrently, so values are an approximate snapshot like the other
+    /// relaxed readers.
+    pub fn slowest_average_latency_us(&self, divisor: u32) -> Option<u32> {
         let count = self.count.load(Relaxed) as usize;
         if count == 0 {
             return None;
@@ -92,9 +93,12 @@ impl WindowLatency {
             values.push(self.latency_us_window[slot as usize].load(Relaxed));
         }
         values.sort_unstable();
-        let percentile = usize::from(percentile.clamp(1, 100));
-        let rank = (count * percentile).div_ceil(100).clamp(1, count);
-        values.get(rank - 1).copied()
+        let slow_count = count.div_ceil(divisor.max(1) as usize).max(1);
+        let sum: u64 = values[count - slow_count..]
+            .iter()
+            .map(|value| u64::from(*value))
+            .sum();
+        Some(u32::try_from(sum / slow_count as u64).unwrap_or(u32::MAX))
     }
 }
 
@@ -103,26 +107,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percentile_latency_uses_nearest_rank_and_window_rollover() {
-        let window = WindowLatency::new(32);
-        assert_eq!(window.percentile_latency_us(95), None);
-        for value in 1..=32u32 {
+    fn slowest_average_uses_top_decile_and_rolls_over() {
+        let window = WindowLatency::new(100);
+        assert_eq!(window.slowest_average_latency_us(10), None);
+        for value in 1..=100u32 {
             window.record_latency(value);
         }
-        assert_eq!(window.percentile_latency_us(95), Some(31));
-        assert_eq!(window.get_latency_us::<u32>(), 16);
-        for value in 33..=40u32 {
+        // Slowest 10 of 1..=100 are 91..=100; mean is 95.5 -> 95.
+        assert_eq!(window.slowest_average_latency_us(10), Some(95));
+        assert_eq!(window.get_latency_us::<u32>(), 50);
+
+        for value in 101..=110u32 {
             window.record_latency(value);
         }
-        assert_eq!(window.percentile_latency_us(95), Some(39));
-        assert_eq!(window.percentile_latency_us(100), Some(40));
+        // Window now holds 11..=110; slowest 10 mean is 105.5 -> 105.
+        assert_eq!(window.slowest_average_latency_us(10), Some(105));
+        assert_eq!(window.slowest_average_latency_us(100), Some(110));
     }
 
     #[test]
-    fn single_sample_is_its_own_p95() {
-        let window = WindowLatency::new(32);
+    fn single_sample_is_its_own_tail() {
+        let window = WindowLatency::new(100);
         window.record_latency(10_000);
-        assert_eq!(window.percentile_latency_us(95), Some(10_000));
+        assert_eq!(window.slowest_average_latency_us(10), Some(10_000));
     }
 }
 
