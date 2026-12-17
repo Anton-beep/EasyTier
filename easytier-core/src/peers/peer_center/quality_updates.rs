@@ -357,7 +357,7 @@ mod tests {
 
     fn profile(weight: u32, hop_penalty: u32) -> RoutingQualityProfile {
         RoutingQualityProfile {
-            version: 1,
+            version: crate::peers::quality::ROUTING_QUALITY_PROFILE_VERSION,
             weight,
             hop_penalty,
         }

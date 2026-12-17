@@ -6969,7 +6969,7 @@ mod tests {
 
     fn wire_profile(weight: u32) -> RoutingQualityProfile {
         RoutingQualityProfile {
-            version: 1,
+            version: crate::peers::quality::ROUTING_QUALITY_PROFILE_VERSION,
             weight,
             hop_penalty: 5,
         }
@@ -7502,7 +7502,7 @@ mod tests {
         // Unsupported wire version on B.
         let mut unsupported = triangle_rows(1000);
         unsupported[1].1.quality_profile = Some(RoutingQualityProfile {
-            version: 2,
+            version: 3,
             weight: 2,
             hop_penalty: 5,
         });

@@ -183,9 +183,10 @@ fn clear_quality_pending(state: &mut QualitySelectionState) {
 /// One quality-mode hold evaluation. The incumbent cache is never cleared
 /// before comparing: a challenger must be at least 10% cheaper
 /// (`10 * challenger <= 9 * incumbent`) at two consecutive evaluations to
-/// displace a measured incumbent. A measured candidate supersedes an
-/// unmeasured incumbent immediately, and closure of the incumbent triggers
-/// immediate reselection. Caller must hold the selection lock (`state`).
+/// displace a measured incumbent. Recovering links are excluded as
+/// challengers; a measured candidate supersedes an unmeasured incumbent
+/// immediately, and closure of the incumbent triggers immediate
+/// reselection. Caller must hold the selection lock (`state`).
 fn evaluate_quality_selection(
     state: &mut QualitySelectionState,
     conns: &ConnMap,

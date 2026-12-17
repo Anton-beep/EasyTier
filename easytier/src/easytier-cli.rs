@@ -1181,7 +1181,7 @@ mod tests {
         );
 
         // Peer-center: legacy minimum stays distinguishable from the
-        // selected link, and probe loss is never invented as measured 0.
+        // selected link, and combined link loss is never invented as 0.
         let direct = PeerCenterDirectPeerData {
             node_id: "2".to_owned(),
             hostname: "peer-2".to_owned(),
@@ -1192,7 +1192,7 @@ mod tests {
         };
         assert_eq!(
             format_peer_center_direct_peer(&direct),
-            "2(peer-2[10.252.0.2/24]): 10ms (selected 25ms, probe loss 0.0%)"
+            "2(peer-2[10.252.0.2/24]): 10ms (selected 25ms, loss 0.0%)"
         );
         let mut direct = direct.clone();
         direct.loss_rate_bps = None;
@@ -1200,9 +1200,9 @@ mod tests {
         assert!(rendered.contains("unknown"));
         assert!(!rendered.contains("0.0%"));
         direct.loss_rate_bps = Some(1000);
-        assert!(format_peer_center_direct_peer(&direct).contains("probe loss 10.0%"));
-        assert_eq!(format_probe_loss_bps(Some(0)), "0.0%");
-        assert_eq!(format_probe_loss_bps(None), "unknown");
+        assert!(format_peer_center_direct_peer(&direct).contains("loss 10.0%"));
+        assert_eq!(format_loss_bps(Some(0)), "0.0%");
+        assert_eq!(format_loss_bps(None), "unknown");
 
         let legacy_direct = PeerCenterDirectPeerData {
             quality_rtt_ms: None,
@@ -1222,7 +1222,7 @@ mod tests {
                 ..direct.clone()
             }],
             quality_profile: Some(PeerCenterQualityProfileData {
-                version: 1,
+                version: 2,
                 weight: 2,
                 hop_penalty: 5,
             }),
@@ -1640,18 +1640,18 @@ struct PeerCenterDirectPeerData {
     hostname: String,
     ipv4: String,
     // Legacy cross-connection minimum RTT (ms); the selected link's
-    // RTT below is a different sample and must not be conflated.
+    // scored p95 RTT below is a different sample and must not be conflated.
     latency_ms: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     quality_rtt_ms: Option<i32>,
-    // Probe loss in basis points; absent means unknown, never zero.
+    // Combined probe/transport loss in basis points; absent means unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     loss_rate_bps: Option<u32>,
 }
 
-/// Probe loss from basis points: measured zero renders as `0.0%`,
+/// Combined link loss from basis points: measured zero renders as `0.0%`,
 /// unknown loss renders as `unknown` (never an invented zero).
-fn format_probe_loss_bps(loss_rate_bps: Option<u32>) -> String {
+fn format_loss_bps(loss_rate_bps: Option<u32>) -> String {
     match loss_rate_bps {
         Some(bps) => format!("{:.1}%", f64::from(bps) / 100.0),
         None => "unknown".to_string(),
@@ -1666,12 +1666,12 @@ fn format_peer_center_direct_peer(peer: &PeerCenterDirectPeerData) -> String {
     match (peer.quality_rtt_ms, peer.loss_rate_bps) {
         (None, None) => base,
         (Some(quality_rtt_ms), loss_rate_bps) => format!(
-            "{base} (selected {quality_rtt_ms}ms, probe loss {})",
-            format_probe_loss_bps(loss_rate_bps)
+            "{base} (selected {quality_rtt_ms}ms, loss {})",
+            format_loss_bps(loss_rate_bps)
         ),
         (None, Some(loss_rate_bps)) => format!(
-            "{base} (selected RTT unknown, probe loss {})",
-            format_probe_loss_bps(Some(loss_rate_bps))
+            "{base} (selected RTT unknown, loss {})",
+            format_loss_bps(Some(loss_rate_bps))
         ),
     }
 }

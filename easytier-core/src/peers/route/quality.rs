@@ -1,10 +1,11 @@
 //! Quality-weighted edge observations and path costs.
 //!
-//! A quality edge score is `hop_penalty + RTT_ms + loss_penalty` (see
-//! `QualityProfile::score`); points are not milliseconds or hops. Path
-//! costs are ordered by `(avoid_count, total_points, hops, first_hop_id)`
-//! with saturating sums, and ordinary points are never encoded into the
-//! legacy avoidance sentinel.
+//! A quality edge score is `hop_penalty + p95_RTT_ms + loss_penalty` (see
+//! `QualityProfile::score`), where loss combines probe and transport
+//! estimates; points are not milliseconds or hops. Path costs are ordered
+//! by `(avoid_count, total_points, hops, first_hop_id)` with saturating
+//! sums, and ordinary points are never encoded into the legacy avoidance
+//! sentinel.
 
 use std::{collections::BTreeSet, ops::Add};
 
@@ -300,7 +301,11 @@ mod tests {
                     )
                 })
                 .collect(),
-            quality_profile: Some(profile(1, 2, 5)),
+            quality_profile: Some(profile(
+                crate::peers::quality::ROUTING_QUALITY_PROFILE_VERSION,
+                2,
+                5,
+            )),
         }
     }
 
