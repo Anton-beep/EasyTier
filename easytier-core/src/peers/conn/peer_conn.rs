@@ -319,6 +319,9 @@ pub struct PeerConn {
     latency_stats: Arc<WindowLatency>,
     rtt_tail_stats: Arc<WindowLatency>,
     stall_epoch: Arc<AtomicU64>,
+    stall_evidence_us: Arc<AtomicU32>,
+    stall_notify: Option<Arc<tokio::sync::Notify>>,
+    on_hold: AtomicBool,
     tcp_retransmit_stats: Option<Arc<dyn TcpRetransmitStats>>,
     published_quality_sample: Arc<ArcSwapOption<LinkSample>>,
     /// Test-only frozen measurement injected at the probe boundary.
@@ -432,6 +435,9 @@ impl PeerConn {
             latency_stats: Arc::new(WindowLatency::new(15)),
             rtt_tail_stats: Arc::new(WindowLatency::new(QUALITY_RTT_WINDOW_SIZE)),
             stall_epoch: Arc::new(AtomicU64::new(0)),
+            stall_evidence_us: Arc::new(AtomicU32::new(0)),
+            stall_notify: None,
+            on_hold: AtomicBool::new(false),
             tcp_retransmit_stats,
             published_quality_sample: Arc::new(ArcSwapOption::empty()),
             #[cfg(test)]
@@ -1415,6 +1421,10 @@ impl PeerConn {
         );
     }
 
+    pub(super) fn set_stall_notify(&mut self, stall_notify: Arc<tokio::sync::Notify>) {
+        self.stall_notify = Some(stall_notify);
+    }
+
     pub fn start_pingpong(&mut self) {
         let mut pingpong = PeerConnPinger::new(
             self.my_peer_id,
@@ -1434,7 +1444,11 @@ impl PeerConn {
         .with_tcp_retransmit_stats(self.tcp_retransmit_stats.clone())
         .with_stall_epoch(
             reliable_probe_transport(&self.tunnel_info).then(|| self.stall_epoch.clone()),
-        );
+        )
+        .with_stall_evidence(
+            reliable_probe_transport(&self.tunnel_info).then(|| self.stall_evidence_us.clone()),
+        )
+        .with_stall_notify(self.stall_notify.clone());
         pingpong.fast_ping = self.fast_ping.clone();
 
         let close_event_notifier = self.close_event_notifier.clone();
@@ -1551,9 +1565,46 @@ impl PeerConn {
         self.stall_epoch.load(Ordering::Relaxed)
     }
 
+    /// Worst RTT evidenced by a stalled probe since the last prompt pong,
+    /// in microseconds; 0 while the link has no outstanding stall evidence.
+    pub(crate) fn stall_evidence_us(&self) -> u32 {
+        self.stall_evidence_us.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn clear_stall_evidence(&self) {
+        self.stall_evidence_us.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_on_hold(&self) -> bool {
+        self.on_hold.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_on_hold(&self, on_hold: bool) {
+        self.on_hold.store(on_hold, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_notify_matches_for_test(&self, notify: &Arc<tokio::sync::Notify>) -> bool {
+        self.stall_notify
+            .as_ref()
+            .is_some_and(|stored| Arc::ptr_eq(stored, notify))
+    }
+
     #[cfg(test)]
     pub(crate) fn record_stall_for_test(&self) {
         self.stall_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_stall_with_rtt_for_test(&self, rtt_us: u64) {
+        self.stall_epoch.fetch_add(1, Ordering::Relaxed);
+        let rtt_us = u32::try_from(rtt_us).unwrap_or(u32::MAX);
+        self.stall_evidence_us.fetch_max(rtt_us, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_stall_evidence_for_test(&self) {
+        self.clear_stall_evidence();
     }
 
     pub(crate) fn quality_sample(&self) -> Option<LinkSample> {

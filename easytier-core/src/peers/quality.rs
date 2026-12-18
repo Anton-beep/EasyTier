@@ -21,9 +21,24 @@ pub(crate) const TRANSPORT_LOSS_WINDOW: usize = 100;
 /// Minimum segments over the transport window before a loss ratio is reported.
 pub(crate) const MIN_TRANSPORT_SEGMENTS_FOR_LOSS: u64 = 20;
 
-/// A successful probe at or above this RTT counts as a stall on a reliable
-/// transport and starts recovery probation.
+/// Minimum RTT at or above which a successful probe counts as a stall on a
+/// reliable transport and starts recovery probation.
 pub(crate) const STALL_PROBE_RTT_US: u64 = 500_000;
+
+/// A slow probe must also exceed the link's usual average RTT by this factor.
+pub(crate) const STALL_PROBE_RTT_MULTIPLE: u64 = 5;
+
+/// Tail elevation relative to the window average; above minor jitter so
+/// single extreme samples still age out fast without pinning idle links.
+pub(crate) const TAIL_ELEVATED_RTT_MULTIPLE: u64 = 4;
+
+/// Probe RTT that counts as a stall for a link whose usual round trip is
+/// `avg_rtt_us`: at least [`STALL_PROBE_RTT_US`] and
+/// [`STALL_PROBE_RTT_MULTIPLE`] times its usual ping, so one lost packet on
+/// a long path does not look like a stall.
+pub(crate) fn stall_probe_threshold_us(avg_rtt_us: u64) -> u64 {
+    STALL_PROBE_RTT_US.max(avg_rtt_us.saturating_mul(STALL_PROBE_RTT_MULTIPLE))
+}
 
 /// Scoring profile for quality-first routing, resolved from instance flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,9 +158,11 @@ impl LinkSample {
         u32::try_from(rtt_ms.clamp(1, u64::from(u32::MAX))).unwrap_or(u32::MAX)
     }
 
-    /// Tail elevated enough to keep probing fast so slow samples age out.
+    /// Tail far above the window average, elevated enough to keep probing
+    /// fast so slow samples age out without keeping mildly jittery links
+    /// fast forever.
     pub(crate) fn tail_is_elevated(&self) -> bool {
-        self.rtt_us >= STALL_PROBE_RTT_US || self.rtt_us >= self.avg_rtt_us.saturating_mul(2)
+        self.rtt_us >= self.avg_rtt_us.saturating_mul(TAIL_ELEVATED_RTT_MULTIPLE)
     }
 }
 
@@ -437,15 +454,20 @@ mod tests {
     }
 
     #[test]
-    fn tail_elevation_uses_floor_or_double_average() {
+    fn tail_elevation_requires_multiple_of_average_not_minor_jitter() {
         let sample = |tail_us: u64, avg_us: u64| LinkSample {
             rtt_us: tail_us,
             avg_rtt_us: avg_us,
             loss_bps: Some(0),
         };
-        assert!(sample(500_000, 500_000).tail_is_elevated());
+        assert!(sample(3_000_000, 20_000).tail_is_elevated());
+        assert!(sample(750_000, 150_000).tail_is_elevated());
+        assert!(sample(600_000, 150_000).tail_is_elevated());
+        assert!(!sample(599_999, 150_000).tail_is_elevated());
+        assert!(!sample(500_000, 500_000).tail_is_elevated());
         assert!(sample(300_000, 50_000).tail_is_elevated());
-        assert!(sample(100_000, 40_000).tail_is_elevated());
+        assert!(!sample(199_999, 50_000).tail_is_elevated());
+        assert!(!sample(100_000, 40_000).tail_is_elevated());
         assert!(!sample(70_000, 40_000).tail_is_elevated());
         assert!(!sample(20_000, 20_000).tail_is_elevated());
     }
@@ -476,11 +498,13 @@ mod tests {
         assert_eq!(one_slow.avg_rtt_us, 21_800);
         assert!(!one_slow.tail_is_elevated());
 
-        // A second slow sample raises the slowest-decile average smoothly.
+        // A second slow sample raises the slowest-decile average smoothly
+        // without keeping the link in fast probing.
         latency.record_latency(200_000);
         let two_slow = sample();
         assert_eq!(two_slow.rtt_us, 56_000);
         assert_eq!(two_slow.avg_rtt_us, 23_600);
+        assert!(!two_slow.tail_is_elevated());
 
         // A 3 s stall still contributes through the slowest decile and marks
         // the tail elevated so fast probing ages it out.

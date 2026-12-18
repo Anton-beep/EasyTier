@@ -42,6 +42,19 @@ const RECOVERY_HEALTHY_TICKS: u32 = 6;
 const FAR_WORSE_RECOVERY_RATIO: u64 = 2;
 const FAR_WORSE_RECOVERY_DELTA: u64 = 100;
 
+/// One stalled probe may be a blip; two or more within one probation
+/// episode corroborate an ongoing stall and switch scoring to the
+/// evidenced worst RTT.
+const MIN_STALL_EVENTS_FOR_EVIDENCE_SCORE: u32 = 2;
+
+/// Per-connection recovery probation: completed healthy maintenance
+/// ticks since the last stall, and stall events since the episode began.
+#[derive(Default)]
+struct RecoveryProbation {
+    healthy_ticks: u32,
+    stall_events: u32,
+}
+
 /// Quality hold state guarded by `Peer::default_conn_update_lock`, the
 /// existing selection lock.
 #[derive(Default)]
@@ -49,7 +62,7 @@ struct QualitySelectionState {
     incumbent_id: Option<PeerConnId>,
     pending_challenger_id: Option<PeerConnId>,
     pending_streak: u32,
-    recovering: BTreeMap<PeerConnId, u32>,
+    recovering: BTreeMap<PeerConnId, RecoveryProbation>,
     stall_epochs: BTreeMap<PeerConnId, u64>,
 }
 
@@ -76,7 +89,7 @@ fn ranked_key(ranked: &RankedMeasuredConn) -> (u64, u64, PeerConnId) {
 fn rank_quality_conns(
     conns: &ConnMap,
     profile: QualityProfile,
-    recovering: &BTreeMap<PeerConnId, u32>,
+    recovering: &BTreeMap<PeerConnId, RecoveryProbation>,
 ) -> (
     Option<RankedMeasuredConn>,
     Option<RankedMeasuredConn>,
@@ -151,26 +164,63 @@ fn update_recovery_state(state: &mut QualitySelectionState, conns: &ConnMap) {
         let conn_id = *entry.key();
         let epoch = conn.stall_epoch();
         let previous = state.stall_epochs.insert(conn_id, epoch);
-        let new_stall = match previous {
-            Some(previous) => previous != epoch,
-            None => epoch > 0,
-        };
-        if new_stall {
-            state.recovering.insert(conn_id, 0);
+        // Count every stall since the last tick, not just that one
+        // happened: bursts between ticks must corroborate the same way.
+        let new_stalls = previous.map_or(epoch, |prev| epoch.wrapping_sub(prev));
+        if new_stalls > 0 {
+            let probation = state.recovering.entry(conn_id).or_default();
+            probation.stall_events = probation
+                .stall_events
+                .saturating_add(u32::try_from(new_stalls).unwrap_or(u32::MAX));
+            probation.healthy_ticks = 0;
+            conn.set_on_hold(true);
             continue;
         }
         if conn.quality_sample().is_some()
-            && let Some(healthy_ticks) = state.recovering.get_mut(&conn_id)
+            && let Some(probation) = state.recovering.get_mut(&conn_id)
         {
-            *healthy_ticks = healthy_ticks.saturating_add(1);
-            if *healthy_ticks >= RECOVERY_HEALTHY_TICKS {
+            probation.healthy_ticks = probation.healthy_ticks.saturating_add(1);
+            if probation.healthy_ticks >= RECOVERY_HEALTHY_TICKS {
                 cleared.push(conn_id);
             }
         }
     }
     for conn_id in cleared {
         state.recovering.remove(&conn_id);
+        if let Some(conn) = conns.get(&conn_id) {
+            conn.value().set_on_hold(false);
+            conn.value().clear_stall_evidence();
+        }
     }
+}
+
+fn is_far_worse(worse_score: u64, better_score: u64) -> bool {
+    worse_score >= better_score.saturating_mul(FAR_WORSE_RECOVERY_RATIO)
+        && worse_score >= better_score.saturating_add(FAR_WORSE_RECOVERY_DELTA)
+}
+
+/// Score for a link on recovery probation. A hard stall times out probes,
+/// so the published sample keeps its pre-stall RTT until pongs return; once
+/// the episode corroborates an ongoing stall, score the link by the worst
+/// RTT its stalled probes evidenced instead of the stale sample. A single
+/// blip that recovers keeps the published score.
+fn recovering_conn_score(
+    conn: &PeerConn,
+    sample: &LinkSample,
+    probation: &RecoveryProbation,
+    profile: QualityProfile,
+) -> u64 {
+    let evidence_us = u64::from(conn.stall_evidence_us());
+    if probation.stall_events < MIN_STALL_EVENTS_FOR_EVIDENCE_SCORE || evidence_us <= sample.rtt_us
+    {
+        return profile.score(sample.rtt_ms(), sample.loss_bps);
+    }
+    let evidenced = LinkSample {
+        rtt_us: evidence_us,
+        avg_rtt_us: sample.avg_rtt_us,
+        loss_bps: sample.loss_bps,
+    };
+    profile.score(evidenced.rtt_ms(), evidenced.loss_bps)
 }
 
 fn select_challenger(
@@ -179,13 +229,19 @@ fn select_challenger(
     incumbent_recovering: bool,
     best_eligible: Option<RankedMeasuredConn>,
     best_any: Option<RankedMeasuredConn>,
-    recovering: &BTreeMap<PeerConnId, u32>,
+    recovering: &BTreeMap<PeerConnId, RecoveryProbation>,
+    profile: QualityProfile,
 ) -> Option<RankedMeasuredConn> {
     if let Some(any) = best_any.filter(|best| best.conn.get_conn_id() != incumbent_id) {
-        let challenger_recovering = recovering.contains_key(&any.conn.get_conn_id());
-        let far_worse = incumbent_score >= any.score.saturating_mul(FAR_WORSE_RECOVERY_RATIO)
-            && incumbent_score >= any.score.saturating_add(FAR_WORSE_RECOVERY_DELTA);
-        if !challenger_recovering || incumbent_recovering || far_worse {
+        let challenger_probation = recovering.get(&any.conn.get_conn_id());
+        // The far-worse escape must judge a recovering challenger by its
+        // stall evidence too, or it pulls traffic back onto a link whose
+        // probes are still stalling.
+        let challenger_score = challenger_probation.map_or(any.score, |probation| {
+            recovering_conn_score(&any.conn, &any.sample, probation, profile)
+        });
+        let far_worse = is_far_worse(incumbent_score, challenger_score);
+        if challenger_probation.is_none() || incumbent_recovering || far_worse {
             return Some(any);
         }
     }
@@ -258,12 +314,17 @@ fn evaluate_quality_selection(
         return;
     };
 
-    let incumbent_score = profile.score(incumbent_sample.rtt_ms(), incumbent_sample.loss_bps);
-    let incumbent_recovering = state.recovering.contains_key(&incumbent_id);
+    let incumbent_recovering = state.recovering.get(&incumbent_id);
+    let incumbent_score = incumbent_recovering.map_or_else(
+        || profile.score(incumbent_sample.rtt_ms(), incumbent_sample.loss_bps),
+        |probation| recovering_conn_score(&incumbent, &incumbent_sample, probation, profile),
+    );
+    let incumbent_recovering = incumbent_recovering.is_some();
     if incumbent_recovering
         && let Some(best) = best_measured
             .as_ref()
             .filter(|best| best.conn.get_conn_id() != incumbent_id)
+            .filter(|best| !is_far_worse(best.score, incumbent_score))
     {
         state.incumbent_id = Some(best.conn.get_conn_id());
         clear_quality_pending(state);
@@ -277,6 +338,7 @@ fn evaluate_quality_selection(
         best_measured,
         best_measured_any,
         &state.recovering,
+        profile,
     );
     // A closed, absent, non-qualifying, or different challenger (pending is
     // keyed by challenger and incumbent IDs) resets the streak.
@@ -350,6 +412,10 @@ fn run_maintenance_tick(
             state.recovering.clear();
             state.stall_epochs.clear();
         }
+        for entry in conns.iter() {
+            entry.value().set_on_hold(false);
+            entry.value().clear_stall_evidence();
+        }
         if conns.len() > 1 {
             default_conn.store(None);
         }
@@ -392,6 +458,7 @@ pub struct Peer {
     quality_profile: Arc<ArcSwapOption<QualityProfile>>,
     // The existing selection lock; also guards the quality hold state.
     default_conn_update_lock: Arc<Mutex<QualitySelectionState>>,
+    stall_notifier: Arc<tokio::sync::Notify>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
@@ -419,6 +486,7 @@ impl Peer {
         let quality_profile = Arc::new(ArcSwapOption::empty());
         quality_profile.store(QualityProfile::from_flags(&context.flags()).map(Arc::new));
         let default_conn_update_lock = Arc::new(Mutex::new(QualitySelectionState::default()));
+        let stall_notifier = Arc::new(tokio::sync::Notify::new());
         let data_active = Arc::new(AtomicBool::new(false));
         let flow_bindings = Mutex::new(FlowBindings::default());
 
@@ -497,9 +565,13 @@ impl Peer {
         let context_copy = context.clone();
         let quality_profile_copy = quality_profile.clone();
         let selection_lock_copy = default_conn_update_lock.clone();
+        let stall_notifier_copy = stall_notifier.clone();
         let default_conn_clear_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                crate::foundation::time::sleep(Duration::from_secs(5)).await;
+                select! {
+                    _ = crate::foundation::time::sleep(Duration::from_secs(5)) => {}
+                    _ = stall_notifier_copy.notified() => {}
+                }
                 run_maintenance_tick(
                     &conns_copy,
                     &context_copy,
@@ -524,6 +596,7 @@ impl Peer {
             default_conn,
             quality_profile,
             default_conn_update_lock,
+            stall_notifier,
             flow_bindings,
             data_active,
             peer_identity_type,
@@ -566,6 +639,9 @@ impl Peer {
         }
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
+        if self.quality_profile().is_some() {
+            conn.set_stall_notify(self.stall_notifier.clone());
+        }
         conn.start_pingpong();
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));
 
@@ -696,12 +772,13 @@ impl Peer {
                 .get(&binding.conn_id)
                 .map(|conn| conn.value().clone());
             if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
-                let recovering = self
-                    .default_conn_update_lock
-                    .lock()
-                    .recovering
-                    .contains_key(&binding.conn_id);
-                if !recovering {
+                let held_default = conn.is_on_hold()
+                    && self
+                        .default_conn
+                        .load_full()
+                        .as_ref()
+                        .is_some_and(|default| Arc::ptr_eq(default, &conn));
+                if !conn.is_on_hold() || held_default {
                     binding.last_active = Instant::now();
                     return Some(conn);
                 }
@@ -1339,6 +1416,83 @@ mod tests {
             .record_stall_for_test();
     }
 
+    fn record_probe_stall_with_rtt(peer: &Peer, conn_id: PeerConnId, rtt_us: u64) {
+        peer.conns
+            .get(&conn_id)
+            .unwrap()
+            .value()
+            .record_stall_with_rtt_for_test(rtt_us);
+    }
+
+    #[tokio::test]
+    async fn quality_stall_keeps_clean_tunnel_over_far_worse_alternative() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (clean, _clean_server) = add_connection(&peer, sender.clone(), None).await;
+        let (lossy, _lossy_server) = add_connection(&peer, sender, None).await;
+        set_quality_score(&peer, clean, 25);
+        // 40% loss under the default profile scores 3225.
+        set_quality_sample(&peer, lossy, 20_000, Some(4000));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), clean);
+
+        // One slow ping on the clean TCP link must not move traffic to the
+        // far worse lossy tunnel and bounce between them.
+        record_probe_stall(&peer, clean);
+        for tick in 0..8 {
+            peer.maintenance_tick();
+            assert_eq!(
+                peer.select_conn().unwrap().get_conn_id(),
+                clean,
+                "tick {tick}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_corroborated_stall_moves_off_despite_far_worse_alternative() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (clean, _clean_server) = add_connection(&peer, sender.clone(), None).await;
+        let (lossy, _lossy_server) = add_connection(&peer, sender, None).await;
+        set_quality_score(&peer, clean, 25);
+        // 40% loss under the default profile scores 3225.
+        set_quality_sample(&peer, lossy, 20_000, Some(4000));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), clean);
+
+        // One stalled probe at 3.5 s is a blip: the published sample still
+        // shows the pre-stall 15 ms, which keeps the clean tunnel selected.
+        record_probe_stall_with_rtt(&peer, clean, 3_500_000);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), clean);
+
+        // A second stalled probe corroborates an ongoing stall: the tunnel
+        // must be scored by the 3.5 s evidence, not the stale sample, so
+        // traffic moves even though the alternative looks far worse on paper.
+        record_probe_stall_with_rtt(&peer, clean, 3_500_000);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), lossy);
+
+        // While probes keep stalling (no prompt pong clears the evidence),
+        // the far-worse escape must not pull traffic back onto the tunnel.
+        record_probe_stall_with_rtt(&peer, clean, 3_500_000);
+        peer.maintenance_tick();
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), lossy);
+
+        // The first prompt pong clears the evidence; the clean tunnel then
+        // wins traffic back through the normal hold rules and stays put.
+        peer.conns
+            .get(&clean)
+            .unwrap()
+            .value()
+            .clear_stall_evidence_for_test();
+        peer.maintenance_tick();
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), clean);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), clean);
+    }
+
     #[tokio::test]
     async fn quality_probe_stall_enters_recovery_probation() {
         let peer = new_quality_peer();
@@ -1360,10 +1514,26 @@ mod tests {
 
         // A real TCP timeout/slow probe marks the incumbent recovering and
         // moves traffic to the healthy link without waiting for the tail window.
+        let on_hold = |peer: &Peer, conn_id: PeerConnId| {
+            peer.conns.get(&conn_id).unwrap().value().is_on_hold()
+        };
+
+        let stall_wired = |peer: &Peer, conn_id: PeerConnId| {
+            peer.conns
+                .get(&conn_id)
+                .unwrap()
+                .value()
+                .stall_notify_matches_for_test(&peer.stall_notifier)
+        };
+        assert!(stall_wired(&peer, stalled));
+        assert!(stall_wired(&peer, healthy));
+
         record_probe_stall(&peer, stalled);
         peer.maintenance_tick();
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), healthy);
         assert!(fast_ping(&peer, stalled));
+        assert!(on_hold(&peer, stalled));
+        assert!(!on_hold(&peer, healthy));
 
         // The stalled link still has the cheaper sample, but must stay
         // healthy for RECOVERY_HEALTHY_TICKS maintenance ticks before it can
@@ -1377,8 +1547,10 @@ mod tests {
             );
             if tick + 1 < RECOVERY_HEALTHY_TICKS {
                 assert!(fast_ping(&peer, stalled), "recovering fast ping {tick}");
+                assert!(on_hold(&peer, stalled), "still held on tick {tick}");
             } else {
                 assert!(!fast_ping(&peer, stalled), "recovery cleared fast ping");
+                assert!(!on_hold(&peer, stalled), "recovery cleared hold");
             }
         }
         peer.maintenance_tick();
@@ -1422,6 +1594,13 @@ mod tests {
         set_quality_score(&peer, recovering, 35);
         peer.maintenance_tick();
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+        set_quality_score(&peer, incumbent, 1905);
+        set_quality_score(&peer, recovering, 35);
+        peer.maintenance_tick();
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), recovering);
+
+        // Once the far-worse rule has moved traffic to the recovering clean
+        // link, stall probation must not kick it back to the lossy incumbent.
         set_quality_score(&peer, incumbent, 1905);
         set_quality_score(&peer, recovering, 35);
         peer.maintenance_tick();
@@ -1695,6 +1874,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quality_held_only_default_flow_stays_on_connection() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (held, _held_server) = add_connection(&peer, sender, None).await;
+        set_quality_sample(&peer, held, 20_000, Some(0));
+        let key = flow(1234);
+        assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), held);
+
+        record_probe_stall(&peer, held);
+        peer.maintenance_tick();
+        assert!(peer.conns.get(&held).unwrap().value().is_on_hold());
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), held);
+        for _ in 0..4 {
+            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), held);
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_probe_stall_wakes_maintenance_immediately() {
+        let peer = new_quality_peer();
+        let (sender, _receiver) = create_packet_recv_chan();
+        let (stalled, _stalled_server) = add_connection(&peer, sender.clone(), None).await;
+        let (healthy, _healthy_server) = add_connection(&peer, sender, None).await;
+        set_quality_sample(&peer, stalled, 20_000, Some(0));
+        set_quality_sample(&peer, healthy, 50_000, Some(0));
+        assert_eq!(peer.select_conn().unwrap().get_conn_id(), stalled);
+
+        record_probe_stall(&peer, stalled);
+        peer.stall_notifier.notify_one();
+        crate::foundation::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if peer.select_conn().unwrap().get_conn_id() == healthy {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn quality_stalled_flow_rebinds_to_healthy_default() {
         let peer = new_quality_peer();
         let (sender, _receiver) = create_packet_recv_chan();
@@ -1722,6 +1943,17 @@ mod tests {
         let (old, _old_server) = add_connection(&peer, sender.clone(), Some(20_000)).await;
         let (new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
         assert_eq!(peer.select_conn().unwrap().get_conn_id(), new);
+        for conn_id in [old, new] {
+            assert!(
+                !peer
+                    .conns
+                    .get(&conn_id)
+                    .unwrap()
+                    .value()
+                    .stall_notify_matches_for_test(&peer.stall_notifier),
+                "legacy connections must not wake quality maintenance"
+            );
+        }
         assert_eq!(peer.selected_quality(), None);
 
         // Legacy five-second maintenance still clears the cache above one
