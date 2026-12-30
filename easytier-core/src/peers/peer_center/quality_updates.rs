@@ -32,9 +32,10 @@ pub const MAP_FULL_REFRESH_AFTER: Duration = Duration::from_secs(120);
 ///
 /// Quality changes are compared against the last *acknowledged* row:
 /// an edge-score change of at least `max(2 points, 10% of the last
-/// reported score)` sustained for two consecutive checks in the same
-/// direction prompts a report, coalescing every changed edge into the
-/// single row sent. Profile and measurement-availability changes,
+/// reported score)`, with the hop penalty capped by
+/// [`QualityProfile::for_link_comparison`], sustained for two consecutive
+/// checks in the same direction prompts a report, coalescing every
+/// changed edge into the single row sent. Profile and measurement-availability changes,
 /// topology changes, center changes and the 60 s refresh prompt
 /// immediately. With quality disabled (no profile and no quality
 /// fields) only the legacy triggers apply.
@@ -101,6 +102,7 @@ impl ReportState {
             .quality_profile
             .as_ref()
             .and_then(QualityProfile::from_wire_profile)
+            .map(QualityProfile::for_link_comparison)
         else {
             // Quality disabled or unvalidated profile: no score-based
             // early reports, preserving the legacy cadence above.
@@ -520,6 +522,20 @@ mod tests {
         assert!(!state.should_report(7, &disabled(1000), at(10)));
         assert!(!state.should_report(7, &disabled(1000), at(59)));
         assert!(state.should_report(7, &disabled(1000), at(60)));
+    }
+
+    #[test]
+    fn quality_high_hop_penalty_still_reports_early() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let link =
+            |rtt: i32, loss: u32| row(Some(profile(2, 1000)), &[(100, rtt, Some(rtt), Some(loss))]);
+        for degraded in [link(100, 0), link(10, 700)] {
+            let mut state = ReportState::new();
+            state.acknowledge(7, link(10, 0), t0);
+            assert!(!state.should_report(7, &degraded, at(5)));
+            assert!(state.should_report(7, &degraded, at(10)));
+        }
     }
 
     fn full_response(entries: &[(PeerId, i32)], digest: Digest) -> GetGlobalPeerMapResponse {

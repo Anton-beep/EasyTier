@@ -273,13 +273,16 @@ fn clear_quality_pending(state: &mut QualitySelectionState) {
 /// displace a measured incumbent. Recovering links are excluded as
 /// challengers; a measured candidate supersedes an unmeasured incumbent
 /// immediately, and closure of the incumbent triggers immediate
-/// reselection. Caller must hold the selection lock (`state`).
+/// reselection. Scores here use the capped hop penalty of
+/// [`QualityProfile::for_link_comparison`]. Caller must hold the selection
+/// lock (`state`).
 fn evaluate_quality_selection(
     state: &mut QualitySelectionState,
     conns: &ConnMap,
     default_conn: &Arc<ArcSwapOption<PeerConn>>,
     profile: QualityProfile,
 ) {
+    let profile = profile.for_link_comparison();
     let (best_measured, best_measured_any, best_unmeasured) =
         rank_quality_conns(conns, profile, &state.recovering);
     let Some(incumbent) = live_incumbent(conns, default_conn, state) else {
@@ -1311,6 +1314,43 @@ mod tests {
                 peer.server_conn_count()
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn quality_high_hop_penalty_still_switches_tunnels() {
+        // (incumbent, better tunnel) as (RTT us, loss bps).
+        for (incumbent_sample, better_sample) in
+            [((100_000, 0), (10_000, 0)), ((20_000, 700), (20_000, 0))]
+        {
+            let mut flags = quality_flags();
+            flags.quality_hop_penalty = 1000;
+            let (sender, _receiver) = create_packet_recv_chan();
+            let peer = Peer::new(
+                2,
+                sender.clone(),
+                Arc::new(NoopPeerContext::default().with_flags(flags)),
+            );
+            let (incumbent, _incumbent_server) = add_connection(&peer, sender.clone(), None).await;
+            set_quality_sample(
+                &peer,
+                incumbent,
+                incumbent_sample.0,
+                Some(incumbent_sample.1),
+            );
+            assert_eq!(peer.select_conn().unwrap().get_conn_id(), incumbent);
+            let (better, _better_server) = add_connection(&peer, sender, None).await;
+            for expected in [incumbent, better] {
+                set_quality_sample(
+                    &peer,
+                    incumbent,
+                    incumbent_sample.0,
+                    Some(incumbent_sample.1),
+                );
+                set_quality_sample(&peer, better, better_sample.0, Some(better_sample.1));
+                peer.maintenance_tick();
+                assert_eq!(peer.select_conn().unwrap().get_conn_id(), expected);
+            }
         }
     }
 

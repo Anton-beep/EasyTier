@@ -36,6 +36,10 @@ pub(crate) const STALL_PROBE_RTT_MULTIPLE: u64 = 5;
 /// single extreme samples still age out fast without pinning idle links.
 pub(crate) const TAIL_ELEVATED_RTT_MULTIPLE: u64 = 4;
 
+/// Largest hop penalty counted when a peer compares its own links with each
+/// other or with their last report. Equals the default hop penalty.
+const MAX_LINK_COMPARISON_HOP_PENALTY: u32 = 5;
+
 /// Probe RTT that counts as a stall for a link whose usual round trip is
 /// `avg_rtt_us`: at least [`STALL_PROBE_RTT_US`] and
 /// [`STALL_PROBE_RTT_MULTIPLE`] times its usual ping, so one lost packet on
@@ -84,6 +88,17 @@ impl QualityProfile {
                 weight: wire.weight,
                 hop_penalty: wire.hop_penalty,
             })
+    }
+
+    /// Profile for relative ("10% better") checks between this peer's own
+    /// links. The hop penalty is the same on both sides, so a large one, set
+    /// to keep relay traffic away, would hide real differences between links.
+    /// Up to the default it stays in, damping tiny changes on fast links.
+    pub(crate) fn for_link_comparison(self) -> Self {
+        Self {
+            hop_penalty: self.hop_penalty.min(MAX_LINK_COMPARISON_HOP_PENALTY),
+            ..self
+        }
     }
 
     /// `hop_penalty + rtt_ms + round_half_up(weight * loss_bps^2 / 10000)`.
