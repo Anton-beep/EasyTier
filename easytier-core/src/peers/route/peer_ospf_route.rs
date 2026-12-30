@@ -377,7 +377,7 @@ impl OspfRouteTable {
     /// Sources of actual eligible OSPF edges (non-suppressed, with a
     /// node-present destination), plus nothing from the peer center.
     /// Suppressed peers, leaves and dangling rows never contribute a
-    /// source, so they neither relay nor block quality activation.
+    /// source, so they neither relay nor count as legacy relays.
     fn eligible_quality_source_ids(
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
@@ -412,14 +412,15 @@ impl OspfRouteTable {
     /// the legacy graph, minus every edge leaving a peer outside
     /// `capable`: legacy peers stay reachable as destinations but can
     /// never be transit. Topology comes only from the OSPF snapshot,
-    /// edge weights only from the frozen quality snapshot.
+    /// edge weights only from the frozen quality snapshot: each edge
+    /// is priced with its source's published profile, so every peer
+    /// computes the same costs even when weights differ.
     fn build_quality_peer_graph(
         my_peer_id: PeerId,
         snapshot: &OspfRouteSnapshot,
         lookup: &OspfRouteSnapshotLookup<'_>,
         map_snapshot: &crate::peers::peer_center::quality_updates::MapSnapshot,
-        profile: QualityProfile,
-        capable: &BTreeSet<PeerId>,
+        capable: &BTreeMap<PeerId, QualityProfile>,
     ) -> (Graph<PeerId, QualityEdge, Directed>, NodeIndex) {
         let mut graph: Graph<PeerId, QualityEdge, Directed> = Graph::new();
         let mut start_node_idx = None;
@@ -445,15 +446,15 @@ impl OspfRouteTable {
             if src != my_peer_id && snapshot.suppressed_peer_ids.contains(&src) {
                 continue;
             }
-            if !capable.contains(&src) {
+            let Some(profile) = capable.get(&src) else {
                 continue;
-            }
+            };
             let avoid_relay = lookup.get_avoid_relay_data(src);
             for dst in &conn.connected_peers {
                 let Some(dst_idx) = peer_id_to_node_index.get(dst) else {
                     continue;
                 };
-                let obs = quality_edge_observation(profile, map_snapshot, src, *dst);
+                let obs = quality_edge_observation(*profile, map_snapshot, src, *dst);
                 graph.add_edge(
                     *src_idx,
                     *dst_idx,
@@ -722,11 +723,10 @@ impl OspfRouteTable {
                 relays
                     .iter()
                     .rev()
-                    .find(|relay| domain.legacy.contains(relay))
-                    .or(domain.legacy.first())
-                    .map_or(domain.mode, |relay| QualityMode::MissingProfile {
-                        blocking_peer_id: *relay,
-                    })
+                    .find_map(|relay| domain.legacy.get(relay))
+                    .or(domain.legacy.values().next())
+                    .copied()
+                    .unwrap_or(domain.mode)
             } else {
                 domain.mode
             };
@@ -751,7 +751,7 @@ impl OspfRouteTable {
         snapshot: &OspfRouteSnapshot,
         policy: NextHopPolicy,
         cost_calc: &T,
-        local_quality_profile: Option<QualityProfile>,
+        quality_first: bool,
     ) {
         let version = snapshot.version;
         self.sync_suppressed_peer_ids(snapshot);
@@ -762,7 +762,7 @@ impl OspfRouteTable {
         // independent. Fallback reuses the legacy latency graph below.
         let domain = if matches!(policy, NextHopPolicy::LeastCost) {
             evaluate_quality_domain(
-                local_quality_profile,
+                quality_first,
                 cost_calc.quality_snapshot(),
                 cost_calc.quality_snapshot_status(),
                 my_peer_id,
@@ -804,14 +804,12 @@ impl OspfRouteTable {
         if matches!(policy, NextHopPolicy::LeastHop) {
             self.gen_next_hop_map_with_least_hop(&graph, &start_node, version);
         } else if domain.mode.is_active() {
-            let profile = local_quality_profile.unwrap();
             let map_snapshot = cost_calc.quality_snapshot().unwrap();
             let (quality_graph, quality_start) = Self::build_quality_peer_graph(
                 my_peer_id,
                 snapshot,
                 &lookup,
                 map_snapshot,
-                profile,
                 &domain.capable,
             );
             // Without legacy relays the quality graph is the full
@@ -1041,11 +1039,6 @@ impl OspfRouteTable {
             QualityMode::UnsupportedProfile { .. } => (
                 RouteQualityPolicy::LatencyFirst,
                 RouteQualityFallbackReason::UnsupportedProfile,
-                false,
-            ),
-            QualityMode::MismatchedProfile { .. } => (
-                RouteQualityPolicy::LatencyFirst,
-                RouteQualityFallbackReason::MismatchedProfile,
                 false,
             ),
             QualityMode::Disabled => unreachable!("disabled handled above"),
@@ -3242,17 +3235,17 @@ impl PeerRouteServiceImpl {
             self.synced_route_info.version.inc();
         }
         let route_snapshot = self.local_route_snapshot();
-        // Resolved local profile from context flags (never raw wire
-        // zero values); both tables build from this one frozen
-        // calculator snapshot.
-        let local_quality_profile = QualityProfile::from_flags(&self.context.flags());
+        // Local flags only switch quality routing on or off; weights,
+        // including this peer's own, come from the published rows of
+        // the one frozen calculator snapshot both tables build from.
+        let quality_first = self.context.flags().quality_first;
 
         self.route_table.build_from_snapshot(
             self.my_peer_id,
             &route_snapshot,
             NextHopPolicy::LeastHop,
             calc_box,
-            local_quality_profile,
+            quality_first,
         );
 
         self.route_table_with_cost.build_from_snapshot(
@@ -3260,7 +3253,7 @@ impl PeerRouteServiceImpl {
             &route_snapshot,
             NextHopPolicy::LeastCost,
             calc_box,
-            local_quality_profile,
+            quality_first,
         );
 
         calc_box.end_update();
@@ -6939,7 +6932,7 @@ mod tests {
             &snapshot,
             NextHopPolicy::LeastHop,
             &DefaultRouteCostCalculator,
-            None,
+            false,
         );
 
         let next_hop = table.get_next_hop(3).unwrap();
@@ -6960,19 +6953,29 @@ mod tests {
         RoutingQualityProfile,
     };
 
-    fn quality_local_profile() -> QualityProfile {
-        QualityProfile {
-            weight: 2,
-            hop_penalty: 5,
-        }
+    fn wire_profile(weight: u32) -> RoutingQualityProfile {
+        wire_profile_with_hop(weight, 5)
     }
 
-    fn wire_profile(weight: u32) -> RoutingQualityProfile {
-        RoutingQualityProfile {
-            version: crate::peers::quality::ROUTING_QUALITY_PROFILE_VERSION,
+    fn wire_profile_with_hop(weight: u32, hop_penalty: u32) -> RoutingQualityProfile {
+        QualityProfile {
             weight,
-            hop_penalty: 5,
+            hop_penalty,
         }
+        .to_wire_profile()
+    }
+
+    /// Profiles this build cannot use: a v1 peer, which assumes uniform
+    /// weights, and out-of-range values.
+    fn unsupported_profiles() -> [RoutingQualityProfile; 3] {
+        [
+            RoutingQualityProfile {
+                version: 1,
+                ..wire_profile(2)
+            },
+            wire_profile(101),
+            wire_profile_with_hop(2, 1001),
+        ]
     }
 
     fn quality_row(
@@ -7141,10 +7144,10 @@ mod tests {
         my: PeerId,
         ospf: &OspfRouteSnapshot,
         calc: &StubQualityCalculator,
-        local: Option<QualityProfile>,
+        quality_first: bool,
     ) -> OspfRouteTable {
         let table = OspfRouteTable::new();
-        table.build_from_snapshot(my, ospf, NextHopPolicy::LeastCost, calc, local);
+        table.build_from_snapshot(my, ospf, NextHopPolicy::LeastCost, calc, quality_first);
         table
     }
 
@@ -7159,12 +7162,11 @@ mod tests {
 
     #[test]
     fn quality_triangle() {
-        let local = Some(quality_local_profile());
         // 10% loss on the direct edge: relay via B at 50 points / 40 ms.
         let rows = triangle_rows(1000);
         let ospf = triangle_ospf(1);
         let calc = StubQualityCalculator::fresh(&rows);
-        let weighted = build_weighted(1, &ospf, &calc, local);
+        let weighted = build_weighted(1, &ospf, &calc, true);
         let hop = weighted.get_next_hop(3).unwrap();
         assert_eq!(
             (
@@ -7179,13 +7181,13 @@ mod tests {
         assert_eq!(hop.quality_mode, QualityMode::Active);
         // The least-hop table from the same snapshot is unchanged.
         let least_hop = OspfRouteTable::new();
-        least_hop.build_from_snapshot(1, &ospf, NextHopPolicy::LeastHop, &calc, local);
+        least_hop.build_from_snapshot(1, &ospf, NextHopPolicy::LeastHop, &calc, true);
         assert_eq!(least_hop.get_next_hop(3).unwrap().next_hop_peer_id, 3);
 
         // 4% direct loss: direct score 47 beats the relay at 50.
         let rows = triangle_rows(400);
         let calc = StubQualityCalculator::fresh(&rows);
-        let weighted = build_weighted(1, &ospf, &calc, local);
+        let weighted = build_weighted(1, &ospf, &calc, true);
         let hop = weighted.get_next_hop(3).unwrap();
         assert_eq!(
             (
@@ -7206,7 +7208,7 @@ mod tests {
         };
         let rows = triangle_rows(1000);
         let calc = StubQualityCalculator::fresh(&rows);
-        let weighted = build_weighted(1, &alone, &calc, local);
+        let weighted = build_weighted(1, &alone, &calc, true);
         let hop = weighted.get_next_hop(3).unwrap();
         assert_eq!(
             (
@@ -7220,8 +7222,13 @@ mod tests {
     }
 
     fn quality_triangle_service() -> PeerRouteServiceImpl {
+        quality_triangle_service_with_weight(2)
+    }
+
+    fn quality_triangle_service_with_weight(quality_loss_weight: u32) -> PeerRouteServiceImpl {
         let mut flags = crate::proto::common::Flags::defaults();
         flags.quality_first = true;
+        flags.quality_loss_weight = quality_loss_weight;
         let context: ArcPeerContext = Arc::new(NoopPeerContext::default().with_flags(flags));
         let service = PeerRouteServiceImpl::new(1, context);
         for peer_id in 1..=3 {
@@ -7338,19 +7345,41 @@ mod tests {
         assert_eq!(service.synced_route_info.version.get(), 1);
     }
 
+    /// Flags changed from weight 2 to 50, but the map still carries the
+    /// old row: the peer keeps quality routing under the weights everyone
+    /// else sees and switches only once the new row is in the map.
+    #[test]
+    fn quality_changed_flags_use_published_weights() {
+        let service = quality_triangle_service_with_weight(50);
+        let mut rows = triangle_rows(400);
+        *service.cost_calculator.write().unwrap() =
+            Some(Box::new(StubQualityCalculator::fresh(&rows)));
+        service.update_route_table();
+        let table = &service.route_table_with_cost;
+        assert_eq!(table.quality_mode(), QualityMode::Active);
+        let hop = table.get_next_hop(3).unwrap();
+        assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(47)));
+
+        rows[0].1.quality_profile = Some(wire_profile(50));
+        let mut calc = StubQualityCalculator::fresh(&rows);
+        calc.generation = 2;
+        *service.cost_calculator.write().unwrap() = Some(Box::new(calc));
+        assert!(service.rebuild_route_table_if_cost_changed());
+        // Direct is now 10 + 5 + 50 * 4^2 = 815 points.
+        let hop = service.route_table_with_cost.get_next_hop(3).unwrap();
+        assert_eq!((hop.next_hop_peer_id, hop.quality_score), (2, Some(50)));
+    }
+
     #[test]
     fn quality_route_diagnostics() {
         use crate::proto::api::instance::Route as ApiRoute;
         use crate::proto::common::{RouteQuality, RouteQualityFallbackReason, RouteQualityPolicy};
 
-        let local = Some(quality_local_profile());
         let ospf = triangle_ospf(1);
-        let route_to_3 = |calc: &StubQualityCalculator,
-                          local_profile: Option<QualityProfile>,
-                          p2p_only: bool| {
+        let route_to_3 = |calc: &StubQualityCalculator, quality_first: bool, p2p_only: bool| {
             let least_hop = OspfRouteTable::new();
-            least_hop.build_from_snapshot(1, &ospf, NextHopPolicy::LeastHop, calc, local_profile);
-            let weighted = build_weighted(1, &ospf, calc, local_profile);
+            least_hop.build_from_snapshot(1, &ospf, NextHopPolicy::LeastHop, calc, quality_first);
+            let weighted = build_weighted(1, &ospf, calc, quality_first);
             let routes = least_hop.list_routes(1, &weighted, p2p_only);
             // The legacy self row is never listed as a remote route.
             assert!(routes.iter().all(|route| route.peer_id != 1));
@@ -7362,7 +7391,7 @@ mod tests {
         // table still selects.
         let rows = triangle_rows(1000);
         let calc = StubQualityCalculator::fresh(&rows);
-        let route = route_to_3(&calc, local, false);
+        let route = route_to_3(&calc, true, false);
         assert_eq!(
             (route.next_hop_peer_id, route.cost, route.path_latency),
             (3, 1, 10)
@@ -7402,18 +7431,33 @@ mod tests {
                 .contains_key("blocking_peer_id")
         );
 
-        // Mismatched profile on B: latency-first fallback names the
+        // Different weights on B: still quality, with B's own link
+        // priced by B's profile (A->B 25 + B->C 29).
+        let mut different = triangle_rows(1000);
+        different[1].1.quality_profile = Some(wire_profile_with_hop(3, 9));
+        let calc = StubQualityCalculator::fresh(&different);
+        let route = route_to_3(&calc, true, false);
+        assert_eq!(
+            route.route_quality,
+            Some(RouteQuality {
+                score: Some(54),
+                ..expected
+            })
+        );
+        assert_eq!(route.next_hop_peer_id_latency_first, Some(2));
+
+        // Unsupported own row: latency-first fallback names the
         // blocking peer and carries no quality score.
-        let mut mismatched = triangle_rows(1000);
-        mismatched[1].1.quality_profile = Some(wire_profile(3));
-        let calc = StubQualityCalculator::fresh(&mismatched);
-        let route = route_to_3(&calc, local, false);
+        let mut unsupported = triangle_rows(1000);
+        unsupported[0].1.quality_profile = Some(unsupported_profiles()[0]);
+        let calc = StubQualityCalculator::fresh(&unsupported);
+        let route = route_to_3(&calc, true, false);
         assert_eq!(
             route.route_quality,
             Some(RouteQuality {
                 policy: RouteQualityPolicy::LatencyFirst as i32,
-                fallback_reason: RouteQualityFallbackReason::MismatchedProfile as i32,
-                blocking_peer_id: Some(2),
+                fallback_reason: RouteQualityFallbackReason::UnsupportedProfile as i32,
+                blocking_peer_id: Some(1),
                 score: None,
                 estimated_rtt: false,
             })
@@ -7424,18 +7468,18 @@ mod tests {
         let json = serde_json::to_value(ApiRoute::from(route)).unwrap();
         assert_eq!(
             json["route_quality"]["blocking_peer_id"],
-            serde_json::json!(2)
+            serde_json::json!(1)
         );
         assert_eq!(
             json["route_quality"]["fallback_reason"],
-            serde_json::json!("ROUTE_QUALITY_FALLBACK_REASON_MISMATCHED_PROFILE")
+            serde_json::json!("ROUTE_QUALITY_FALLBACK_REASON_UNSUPPORTED_PROFILE")
         );
 
         // p2p_only suppresses weighted forwarding: the hypothetical
         // quality route must not be reported as used.
         let rows = triangle_rows(1000);
         let calc = StubQualityCalculator::fresh(&rows);
-        let route = route_to_3(&calc, local, true);
+        let route = route_to_3(&calc, true, true);
         assert_eq!(
             route.route_quality,
             Some(RouteQuality {
@@ -7448,109 +7492,99 @@ mod tests {
         );
 
         // Quality disabled locally: no diagnostics, legacy route only.
-        let route = route_to_3(&calc, None, false);
+        let route = route_to_3(&calc, false, false);
         assert_eq!(route.route_quality, None);
         assert_eq!(route.next_hop_peer_id_latency_first, Some(3));
     }
 
     #[test]
     fn quality_domain() {
-        let local = Some(quality_local_profile());
         let ospf = triangle_ospf(1);
         let rows = triangle_rows(1000);
 
         // Disabled local profile: legacy latency chooses the direct edge.
         let calc = StubQualityCalculator::fresh(&rows);
-        let t = build_weighted(1, &ospf, &calc, None);
+        let t = build_weighted(1, &ospf, &calc, false);
         assert_eq!(t.quality_mode(), QualityMode::Disabled);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 3);
         assert_eq!(t.get_next_hop(3).unwrap().quality_score, None);
 
         // Missing map.
         let mut calc = StubQualityCalculator::new(None, QualitySnapshotStatus::Missing, &rows);
-        let t = build_weighted(1, &ospf, &calc, local);
+        let t = build_weighted(1, &ospf, &calc, true);
         assert_eq!(t.quality_mode(), QualityMode::MissingMap);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 3);
         assert_eq!(t.get_next_hop(3).unwrap().quality_score, None);
 
         // Stale map is distinguished from missing, same topology.
         calc.status = QualitySnapshotStatus::Stale;
-        let t = build_weighted(1, &ospf, &calc, local);
+        let t = build_weighted(1, &ospf, &calc, true);
         assert_eq!(t.quality_mode(), QualityMode::StaleMap);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 3);
 
         // B has no profile and is only excluded from transit; C
-        // publishes a different profile and still blocks the domain.
+        // publishes different weights and blocks nothing.
         let mut stripped = triangle_rows(1000);
         stripped[1].1.quality_profile = None;
         stripped[2].1.quality_profile = Some(wire_profile(3));
         let calc = StubQualityCalculator::fresh(&stripped);
-        let t = build_weighted(1, &ospf, &calc, local);
-        assert_eq!(
-            t.quality_mode(),
-            QualityMode::MismatchedProfile {
-                blocking_peer_id: 3
-            }
-        );
-        assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 3);
+        let t = build_weighted(1, &ospf, &calc, true);
+        assert_eq!(t.quality_mode(), QualityMode::Active);
+        let hop = t.get_next_hop(3).unwrap();
+        assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(215)));
 
-        // Recovery: matching profiles restore quality routing.
+        // Recovery: B's restored profile makes it a relay again.
         let calc = StubQualityCalculator::fresh(&rows);
-        let t = build_weighted(1, &ospf, &calc, local);
+        let t = build_weighted(1, &ospf, &calc, true);
         assert_eq!(t.quality_mode(), QualityMode::Active);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 2);
 
-        // Unsupported wire version on B.
-        let mut unsupported = triangle_rows(1000);
-        unsupported[1].1.quality_profile = Some(RoutingQualityProfile {
-            version: 3,
-            weight: 2,
-            hop_penalty: 5,
-        });
-        let calc = StubQualityCalculator::fresh(&unsupported);
-        let t = build_weighted(1, &ospf, &calc, local);
-        assert_eq!(
-            t.quality_mode(),
-            QualityMode::UnsupportedProfile {
-                blocking_peer_id: 2
-            }
-        );
+        // An unsupported profile on B only excludes it from transit; in
+        // the local row it disables the domain, because the other peers
+        // do not count the local peer as a relay either.
+        for profile in unsupported_profiles() {
+            let mut remote = triangle_rows(1000);
+            remote[1].1.quality_profile = Some(profile);
+            let calc = StubQualityCalculator::fresh(&remote);
+            let t = build_weighted(1, &ospf, &calc, true);
+            assert_eq!(t.quality_mode(), QualityMode::Active, "{profile:?}");
+            let hop = t.get_next_hop(3).unwrap();
+            assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(215)));
 
-        // Mismatched weight on B.
-        let mut mismatched = triangle_rows(1000);
-        mismatched[1].1.quality_profile = Some(wire_profile(3));
-        let calc = StubQualityCalculator::fresh(&mismatched);
-        let t = build_weighted(1, &ospf, &calc, local);
-        assert_eq!(
-            t.quality_mode(),
-            QualityMode::MismatchedProfile {
-                blocking_peer_id: 2
-            }
-        );
+            let mut own = triangle_rows(1000);
+            own[0].1.quality_profile = Some(profile);
+            let calc = StubQualityCalculator::fresh(&own);
+            let t = build_weighted(1, &ospf, &calc, true);
+            assert_eq!(
+                t.quality_mode(),
+                QualityMode::UnsupportedProfile {
+                    blocking_peer_id: 1
+                },
+                "{profile:?}"
+            );
+            let hop = t.get_next_hop(3).unwrap();
+            assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, None));
+        }
 
-        // Local mismatch: the center row for peer 1 disagrees with the
-        // resolved local profile.
-        let mut local_mismatch = triangle_rows(1000);
-        local_mismatch[0].1.quality_profile = Some(wire_profile(3));
-        let calc = StubQualityCalculator::fresh(&local_mismatch);
-        let t = build_weighted(1, &ospf, &calc, local);
-        assert_eq!(
-            t.quality_mode(),
-            QualityMode::MismatchedProfile {
-                blocking_peer_id: 1
-            }
-        );
+        // Different weights on B: B stays a relay and prices B->C itself.
+        let mut different = triangle_rows(1000);
+        different[1].1.quality_profile = Some(wire_profile_with_hop(3, 9));
+        let calc = StubQualityCalculator::fresh(&different);
+        let t = build_weighted(1, &ospf, &calc, true);
+        assert_eq!(t.quality_mode(), QualityMode::Active);
+        let hop = t.get_next_hop(3).unwrap();
+        assert_eq!((hop.next_hop_peer_id, hop.quality_score), (2, Some(54)));
 
         // Absent local row blocks like a stripped local profile, even
-        // when every other contributor matches: the shared snapshot
-        // must carry a current matching profile for the local peer too,
-        // or two nodes could choose different policies.
+        // when every other contributor has one: the shared snapshot must
+        // carry a supported profile for the local peer too, or two nodes
+        // could choose different policies.
         let absent_self: Vec<_> = triangle_rows(1000)
             .into_iter()
             .filter(|(peer_id, _)| *peer_id != 1)
             .collect();
         let calc = StubQualityCalculator::fresh(&absent_self);
-        let t = build_weighted(1, &ospf, &calc, local);
+        let t = build_weighted(1, &ospf, &calc, true);
         assert_eq!(
             t.quality_mode(),
             QualityMode::MissingProfile {
@@ -7571,7 +7605,7 @@ mod tests {
         let mut leaf_rows = triangle_rows(1000);
         leaf_rows[2].1.quality_profile = None;
         let calc = StubQualityCalculator::fresh(&leaf_rows);
-        let t = build_weighted(1, &leaf_ospf, &calc, local);
+        let t = build_weighted(1, &leaf_ospf, &calc, true);
         assert_eq!(t.quality_mode(), QualityMode::Active);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 2);
 
@@ -7590,7 +7624,7 @@ mod tests {
         let mut suppressed_rows = triangle_rows(1000);
         suppressed_rows[1].1.quality_profile = None;
         let calc = StubQualityCalculator::fresh(&suppressed_rows);
-        let t = build_weighted(1, &suppressed_ospf, &calc, local);
+        let t = build_weighted(1, &suppressed_ospf, &calc, true);
         assert_eq!(t.quality_mode(), QualityMode::Active);
         let hop = t.get_next_hop(3).unwrap();
         assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(215)));
@@ -7601,7 +7635,7 @@ mod tests {
         let mut dangling_rows = triangle_rows(1000);
         dangling_rows.push((99, quality_row(None, &[(1, 1, Some(1), Some(0))])));
         let calc = StubQualityCalculator::fresh(&dangling_rows);
-        let t = build_weighted(1, &ospf, &calc, local);
+        let t = build_weighted(1, &ospf, &calc, true);
         assert_eq!(t.quality_mode(), QualityMode::Active);
         assert_eq!(t.get_next_hop(3).unwrap().next_hop_peer_id, 2);
         assert!(t.get_next_hop(99).is_none());
@@ -7610,14 +7644,13 @@ mod tests {
     #[test]
     fn quality_mixed_rollout_transit() {
         use crate::proto::common::{RouteQualityFallbackReason, RouteQualityPolicy};
-        let local = Some(quality_local_profile());
         let ospf = triangle_ospf(1);
 
         // Legacy destination C behind the lossy direct edge: B is
         // capable, so the loss-aware relay path ends at C.
         let mut rows = triangle_rows(1000);
         rows[2].1.quality_profile = None;
-        let t = build_weighted(1, &ospf, &StubQualityCalculator::fresh(&rows), local);
+        let t = build_weighted(1, &ospf, &StubQualityCalculator::fresh(&rows), true);
         assert_eq!(t.quality_mode(), QualityMode::Active);
         let hop = t.get_next_hop(3).unwrap();
         assert_eq!(
@@ -7634,48 +7667,64 @@ mod tests {
             .filter(|(peer_id, _)| *peer_id != 2)
             .collect();
         for rows in [stripped, absent] {
-            let t = build_weighted(1, &ospf, &StubQualityCalculator::fresh(&rows), local);
+            let t = build_weighted(1, &ospf, &StubQualityCalculator::fresh(&rows), true);
             let hop = t.get_next_hop(3).unwrap();
             assert_eq!((hop.next_hop_peer_id, hop.quality_score), (3, Some(215)));
             let hop = t.get_next_hop(2).unwrap();
             assert_eq!((hop.next_hop_peer_id, hop.quality_score), (2, Some(25)));
         }
 
-        // C only reachable through legacy B: that destination alone
-        // falls back, names B, and stays reachable.
+        // C only reachable through B, which has no profile or an
+        // unsupported one: that destination alone falls back, names B
+        // with the reason, and stays reachable.
         let line = OspfRouteSnapshot {
             peer_infos: vec![peer(1), peer(2), peer(3)],
             conn_map: vec![connected(1, [2]), connected(2, [1, 3]), connected(3, [2])],
             suppressed_peer_ids: BTreeSet::new(),
             version: 1,
         };
-        let mut rows = triangle_rows(0);
-        rows[1].1.quality_profile = None;
-        let calc = StubQualityCalculator::fresh(&rows);
-        let t = build_weighted(1, &line, &calc, local);
-        assert_eq!(t.get_next_hop(2).unwrap().quality_score, Some(25));
-        let hop = t.get_next_hop(3).unwrap();
-        assert_eq!(
-            (hop.next_hop_peer_id, hop.path_latency, hop.quality_score),
-            (2, 40, None)
+        let missing = (
+            None,
+            QualityMode::MissingProfile {
+                blocking_peer_id: 2,
+            },
+            RouteQualityFallbackReason::MissingProfile,
         );
-        let blocked = QualityMode::MissingProfile {
-            blocking_peer_id: 2,
-        };
-        assert_eq!(hop.quality_mode, blocked);
-        let least_hop = OspfRouteTable::new();
-        least_hop.build_from_snapshot(1, &line, NextHopPolicy::LeastHop, &calc, local);
-        let quality = least_hop
-            .list_routes(1, &t, false)
-            .into_iter()
-            .find(|route| route.peer_id == 3)
-            .and_then(|route| route.route_quality)
-            .unwrap();
-        assert_eq!(quality.policy, RouteQualityPolicy::LatencyFirst as i32);
-        assert_eq!(
-            (quality.fallback_reason, quality.blocking_peer_id),
-            (RouteQualityFallbackReason::MissingProfile as i32, Some(2))
-        );
+        let unsupported = unsupported_profiles().map(|profile| {
+            (
+                Some(profile),
+                QualityMode::UnsupportedProfile {
+                    blocking_peer_id: 2,
+                },
+                RouteQualityFallbackReason::UnsupportedProfile,
+            )
+        });
+        for (profile, blocked, reason) in [missing].into_iter().chain(unsupported) {
+            let mut rows = triangle_rows(0);
+            rows[1].1.quality_profile = profile;
+            let calc = StubQualityCalculator::fresh(&rows);
+            let t = build_weighted(1, &line, &calc, true);
+            assert_eq!(t.get_next_hop(2).unwrap().quality_score, Some(25));
+            let hop = t.get_next_hop(3).unwrap();
+            assert_eq!(
+                (hop.next_hop_peer_id, hop.path_latency, hop.quality_score),
+                (2, 40, None)
+            );
+            assert_eq!(hop.quality_mode, blocked);
+            let least_hop = OspfRouteTable::new();
+            least_hop.build_from_snapshot(1, &line, NextHopPolicy::LeastHop, &calc, true);
+            let quality = least_hop
+                .list_routes(1, &t, false)
+                .into_iter()
+                .find(|route| route.peer_id == 3)
+                .and_then(|route| route.route_quality)
+                .unwrap();
+            assert_eq!(quality.policy, RouteQualityPolicy::LatencyFirst as i32);
+            assert_eq!(
+                (quality.fallback_reason, quality.blocking_peer_id),
+                (reason as i32, Some(2))
+            );
+        }
 
         // Relay avoidance outranks quality: capable relay 2 avoids
         // relaying, legacy relay 3 does not, so 4 is reached through 3.
@@ -7697,7 +7746,7 @@ mod tests {
             suppressed_peer_ids: BTreeSet::new(),
             version: 1,
         };
-        let t = build_weighted(1, &diamond, &StubQualityCalculator::fresh(&rows), local);
+        let t = build_weighted(1, &diamond, &StubQualityCalculator::fresh(&rows), true);
         let hop = t.get_next_hop(4).unwrap();
         assert_eq!(
             (hop.next_hop_peer_id, hop.quality_mode),
@@ -7710,10 +7759,106 @@ mod tests {
         );
     }
 
+    /// Both relays reach D (3) directly and through each other. If each
+    /// priced the whole path with its own weights, A (1) would see 115 via
+    /// B against 126 direct, B (2) would see 89 via A against 98 direct,
+    /// and packets to D would bounce between them. Published weights give
+    /// both the same costs.
+    #[test]
+    fn quality_different_weights_agree_without_loop() {
+        let rows_with = |b_to_d: &[(PeerId, i32, Option<i32>, Option<u32>)]| {
+            vec![
+                (
+                    1,
+                    quality_row(
+                        Some(wire_profile_with_hop(6, 10)),
+                        &[(2, 5, Some(5), Some(0)), (3, 20, Some(20), Some(400))],
+                    ),
+                ),
+                (
+                    2,
+                    quality_row(
+                        Some(wire_profile_with_hop(3, 8)),
+                        &[&[(1, 5, Some(5), Some(0))], b_to_d].concat(),
+                    ),
+                ),
+                (
+                    3,
+                    quality_row(
+                        Some(wire_profile_with_hop(100, 1000)),
+                        &[(1, 20, Some(20), Some(400)), (2, 90, Some(90), Some(0))],
+                    ),
+                ),
+            ]
+        };
+        // Without B's own sample the edge B->D is measured by D's row,
+        // yet still priced with B's weights: the result must not change.
+        for rows in [rows_with(&[(3, 90, Some(90), Some(0))]), rows_with(&[])] {
+            let calc = StubQualityCalculator::fresh(&rows);
+            let ospf = triangle_ospf(1);
+            let hop = |me, dst| {
+                let hop = build_weighted(me, &ospf, &calc, true)
+                    .get_next_hop(dst)
+                    .unwrap();
+                (hop.next_hop_peer_id, hop.quality_score)
+            };
+            assert_eq!(hop(1, 3), (2, Some(113)));
+            assert_eq!(hop(2, 3), (3, Some(98)));
+            // A's price for the shared remainder is exactly B's price.
+            assert_eq!(hop(1, 2), (2, Some(113 - 98)));
+        }
+    }
+
+    #[test]
+    fn quality_high_hop_penalty_repels_transit_only() {
+        // Equal relays 2 and 3 between 1 and 4; a tie prefers 2.
+        let diamond = OspfRouteSnapshot {
+            peer_infos: vec![peer(1), peer(2), peer(3), peer(4)],
+            conn_map: vec![
+                connected(1, [2, 3]),
+                connected(2, [1, 4]),
+                connected(3, [1, 4]),
+                connected(4, [2, 3]),
+            ],
+            suppressed_peer_ids: BTreeSet::new(),
+            version: 1,
+        };
+        let tables = |hop_penalty: u32| {
+            let edge = |peer_id| (peer_id, 10, Some(10), Some(0));
+            let strict = wire_profile_with_hop(2, hop_penalty);
+            let rows = vec![
+                (1, quality_row(Some(wire_profile(2)), &[edge(2), edge(3)])),
+                (2, quality_row(Some(strict), &[edge(1), edge(4)])),
+                (3, quality_row(Some(wire_profile(2)), &[edge(1), edge(4)])),
+                (4, quality_row(Some(wire_profile(2)), &[edge(2), edge(3)])),
+            ];
+            let calc = StubQualityCalculator::fresh(&rows);
+            [1, 2].map(|me| build_weighted(me, &diamond, &calc, true))
+        };
+        let hop = |table: &OspfRouteTable, dst| {
+            let hop = table.get_next_hop(dst).unwrap();
+            (hop.next_hop_peer_id, hop.quality_score.unwrap())
+        };
+        let [others, own] = tables(5);
+        let [others_strict, own_strict] = tables(1000);
+        assert_eq!(hop(&others, 4), (2, 30));
+        assert_eq!(hop(&others_strict, 4), (3, 30));
+        // Peer 2's own routes keep their next hops; every score only
+        // grows by the same 995 points.
+        for dst in [1, 3, 4] {
+            let (next_hop, score) = hop(&own, dst);
+            assert_eq!(hop(&own_strict, dst), (next_hop, score + 995), "{dst}");
+        }
+    }
+
     /// Follows every weighted route through random mixed meshes, each
     /// peer deciding from its own table: every reachable destination is
     /// reached without a repeat visit, and once a packet is on a quality
-    /// path it stays on capable relays with a strictly falling score.
+    /// path it stays on capable relays, each of which reports exactly the
+    /// remainder of its predecessor's score. Capable peers publish random
+    /// different weights; the rest either publish no profile or one this
+    /// build does not support, and route latency-first like v1 builds in
+    /// such a mesh.
     #[test]
     fn quality_mixed_mesh_never_loops() {
         const PEERS: PeerId = 8;
@@ -7726,9 +7871,21 @@ mod tests {
             (state >> 33) % bound
         };
         let (mut quality_relays, mut legacy_relays, mut quality_after_legacy) = (0, 0, 0);
+        let (mut different_relays, mut unsupported_relays) = (0, 0);
         for mesh in 0..400 {
-            let capable: Vec<bool> = (0..PEERS).map(|_| below(100) < 60).collect();
-            let is_capable = |peer_id: PeerId| capable[peer_id as usize - 1];
+            let wires: Vec<Option<RoutingQualityProfile>> = (0..PEERS)
+                .map(|_| match below(100) {
+                    0..60 => Some(wire_profile_with_hop(
+                        [1, 2, 10, 100][below(4) as usize],
+                        [0, 5, 60, 1000][below(4) as usize],
+                    )),
+                    60..80 => Some(unsupported_profiles()[below(3) as usize]),
+                    _ => None,
+                })
+                .collect();
+            let wire = |peer_id: PeerId| wires[peer_id as usize - 1];
+            let profile =
+                |peer_id: PeerId| wire(peer_id).and_then(|w| QualityProfile::from_wire_profile(&w));
             let mut samples: BTreeMap<PeerId, Vec<_>> =
                 (1..=PEERS).map(|peer_id| (peer_id, Vec::new())).collect();
             for a in 1..=PEERS {
@@ -7739,7 +7896,7 @@ mod tests {
                     for (src, dst) in [(a, b), (b, a)] {
                         let rtt = 1 + below(100) as i32;
                         let loss = [0, 0, 300, 1000][below(4) as usize];
-                        let quality = is_capable(src).then_some((rtt, loss));
+                        let quality = wire(src).map(|_| (rtt, loss));
                         samples.get_mut(&src).unwrap().push((
                             dst,
                             rtt,
@@ -7768,21 +7925,29 @@ mod tests {
             };
             let rows: Vec<_> = samples
                 .iter()
-                .map(|(src, edges)| {
-                    let profile = is_capable(*src).then(|| wire_profile(2));
-                    (*src, quality_row(profile, edges))
-                })
+                .map(|(src, edges)| (*src, quality_row(wire(*src), edges)))
                 .collect();
             let calc = StubQualityCalculator::fresh(&rows);
             let tables: Vec<_> = (1..=PEERS)
-                .map(|me| {
-                    let local = is_capable(me).then(quality_local_profile);
-                    build_weighted(me, &ospf, &calc, local)
-                })
+                .map(|me| build_weighted(me, &ospf, &calc, wire(me).is_some()))
                 .collect();
             let table = |peer_id: PeerId| &tables[peer_id as usize - 1];
+            // Price of one directed edge under its source's weights,
+            // computed independently of the route tables.
+            let edge_points = |src: PeerId, dst: PeerId| {
+                let edge = samples[&src].iter().find(|edge| edge.0 == dst).unwrap();
+                profile(src).unwrap().score(edge.1 as u32, edge.3)
+            };
 
             for src in 1..=PEERS {
+                if profile(src).is_none() {
+                    assert!(
+                        (1..=PEERS)
+                            .filter_map(|dst| table(src).get_next_hop(dst))
+                            .all(|hop| hop.quality_score.is_none()),
+                        "mesh {mesh}: {src} must route latency-first"
+                    );
+                }
                 // Topology reachability, independent of any route table.
                 let mut reachable = BTreeSet::from([src]);
                 let mut queue = vec![src];
@@ -7803,39 +7968,56 @@ mod tests {
                         continue;
                     }
                     let (mut at, mut visited) = (src, BTreeSet::new());
-                    let (mut score, mut used_legacy) = (None, false);
+                    let mut used_legacy = false;
+                    // Score still to be paid from `at`, and who set it.
+                    let mut remaining: Option<(u64, PeerId)> = None;
                     while at != dst {
                         assert!(
                             visited.insert(at),
                             "mesh {mesh}: {src} -> {dst} loops at {at}"
                         );
                         let hop = table(at).get_next_hop(dst).unwrap();
-                        if let Some(previous) = score {
-                            assert!(
-                                is_capable(at) && hop.quality_score.is_some_and(|s| s < previous),
-                                "mesh {mesh}: {src} -> {dst} leaves its quality path at {at}"
+                        if let Some((expected, previous)) = remaining {
+                            assert_eq!(
+                                hop.quality_score,
+                                Some(expected),
+                                "mesh {mesh}: {src} -> {dst}: {at} disagrees with {previous}"
                             );
                             quality_relays += 1;
+                            if profile(at) != profile(previous) {
+                                different_relays += 1;
+                            }
                         } else if at != src {
                             legacy_relays += 1;
+                            if wire(at).is_some() && profile(at).is_none() {
+                                unsupported_relays += 1;
+                            }
                         }
-                        if score.is_none() && hop.quality_score.is_some() && used_legacy {
+                        if remaining.is_none() && hop.quality_score.is_some() && used_legacy {
                             quality_after_legacy += 1;
                         }
                         used_legacy |= hop.quality_score.is_none();
-                        score = hop.quality_score;
-                        at = hop.next_hop_peer_id;
+                        let next = hop.next_hop_peer_id;
+                        remaining = hop
+                            .quality_score
+                            .map(|score| (score - edge_points(at, next), at));
+                        at = next;
                     }
+                    // A quality score is spent exactly on arrival.
+                    assert!(
+                        remaining.is_none_or(|(points, _)| points == 0),
+                        "mesh {mesh}: {src} -> {dst} leaves {remaining:?}"
+                    );
                 }
             }
         }
-        // The generator must keep covering all three transit kinds.
+        // The generator must keep covering every kind of transit.
         assert!(quality_relays > 1000 && legacy_relays > 1000 && quality_after_legacy > 100);
+        assert!(different_relays > 1000 && unsupported_relays > 1000);
     }
 
     #[test]
     fn quality_order() {
-        let local = Some(quality_local_profile());
         // Diamond with equal-cost paths via 2 and via 3.
         let p = || Some(wire_profile(2));
         let rows = vec![
@@ -7884,7 +8066,7 @@ mod tests {
                 suppressed_peer_ids: BTreeSet::new(),
                 version: 1,
             };
-            let t = build_weighted(1, &ospf, &calc, local);
+            let t = build_weighted(1, &ospf, &calc, true);
             let hop = t.get_next_hop(4).unwrap();
             assert_eq!(
                 (
@@ -7901,10 +8083,10 @@ mod tests {
         let rows = triangle_rows(1000);
         let calc = StubQualityCalculator::fresh(&rows);
         let ospf = triangle_ospf(1);
-        let from_a = build_weighted(1, &ospf, &calc, local)
+        let from_a = build_weighted(1, &ospf, &calc, true)
             .get_next_hop(3)
             .unwrap();
-        let from_b = build_weighted(2, &ospf, &calc, local)
+        let from_b = build_weighted(2, &ospf, &calc, true)
             .get_next_hop(3)
             .unwrap();
         assert_eq!(from_a.quality_score, Some(50));
@@ -7966,7 +8148,7 @@ mod tests {
             suppressed_peer_ids: BTreeSet::new(),
             version: 1,
         };
-        let t = build_weighted(1, &ospf, &calc, local);
+        let t = build_weighted(1, &ospf, &calc, true);
         let hop = t.get_next_hop(4).unwrap();
         // 15 + (5 + i32::MAX + 20_000) = i32::MAX + 20_020 points.
         assert_eq!(hop.next_hop_peer_id, 3);

@@ -37,11 +37,15 @@ quality_hop_penalty = 5
 - When enabled, quality-first takes precedence over `latency_first` for traffic that can use weighted forwarding. If quality routing is unavailable, use latency-first, even if `latency_first` was not set. Disabling quality-first restores the configured legacy policy.
 - `p2p_only` takes precedence: no new relay paths. Local ranking of parallel direct connections can still use quality. Preserve all existing relay restrictions, including avoidance, suppression and credential checks.
 - Weight is an integer from 1 to 100; hop penalty is an integer from 0 to 1,000. Reject invalid settings rather than wrapping. Zero hop penalty gives the pure quadratic approach. Use the existing flag schema and config round-trip paths; no new GUI controls are required.
-- Configure the same profile on all quality-first peers in a routing domain. Peers without quality-first can stay in the network as endpoints. Expose whether quality routing is active or falling back, and why. A partial rollout must not silently mix incompatible edge weights.
+- Quality-first peers may use different weights and hop penalties and still relay for each other. A peer's settings price only its **own outgoing links**, and they do so for everybody: every peer scores the edge `src -> dst` with the profile `src` publishes. Consequences for the operator:
+  - A peer cannot impose its strictness on links further along a path. A high loss weight makes it avoid its own lossy links, not a relay's lossy next link.
+  - A high hop penalty makes other peers avoid relaying through this peer. It does not change this peer's own choice of first hop, because it is added to all of its links equally.
+  - A low weight and hop penalty make this peer's links look cheap and attract relay traffic.
+- Peers without quality-first can stay in the network as endpoints. Expose whether quality routing is active or falling back, and why.
 
 ## Scoring and measurement
 
-For each directed edge, use the measured round-trip latency and failed-probe fraction of **one connection**. Express loss on the wire in basis points (`100` = 1%, `10,000` = 100%). For weight `W`, hop penalty `H` and loss `b`:
+For each directed edge, use the measured round-trip latency and failed-probe fraction of **one connection**. Express loss on the wire in basis points (`100` = 1%, `10,000` = 100%). For weight `W` and hop penalty `H` published by the edge's source, and loss `b`:
 
 ```text
 loss_penalty = round_half_up(W × b² / 10,000)
@@ -51,7 +55,7 @@ path_score   = sum(edge_score for each edge)
 
 Use integer arithmetic with wide intermediates and checked or saturating path sums on all targets. Use the existing whole-millisecond RTT conversion with a minimum of 1 ms for measured links. Keep sub-millisecond RTT as a local tie-breaker. Never turn an unmeasured zero RTT into a competitive 1 ms quality sample. Reject out-of-range loss and nonpositive advertised RTT as unavailable measurements. Keep the existing avoid-relay priority separate from ordinary scores; a long path or an extreme report must not manufacture or cancel that priority.
 
-Example with `W = 2`, `H = 5`. The clean relay costs `25 + 25 = 50` throughout:
+Example with `W = 2`, `H = 5` on every peer. The clean relay costs `25 + 25 = 50` throughout:
 
 | Direct RTT | Direct probe loss | Loss penalty | Direct score | Preferred path after convergence |
 | ---: | ---: | ---: | ---: | --- |
@@ -95,17 +99,21 @@ Use the existing weighted forwarding path rather than allocating another packet 
 
 | Peer's published profile | Role |
 | --- | --- |
-| Equal to the local profile | Capable: may relay quality traffic. |
+| Current version, valid weight and hop penalty (any values) | Capable: may relay quality traffic. Its outgoing edges are priced with this profile. |
 | None, or no row at all (old version, or quality-first off) | Legacy: may be the destination of a quality path, never transit. |
-| Unsupported version, or different weight or hop penalty | Blocks: the whole weighted table uses legacy latency. Align the settings. |
+| Unsupported version, or weight or hop penalty out of range | Same as legacy, but reported as `unsupported-profile`. |
 
-The local peer must itself have a current matching row, otherwise the whole table falls back; this also covers a missing or stale map. The quality graph contains only edges leaving capable peers. The last hop to a legacy peer is measured by the capable peer before it, so new-to-old paths are loss-aware end to end.
+The local peer must itself have a supported row in the map, otherwise its whole table falls back: other peers do not treat it as a relay, so it must not act as one. This also covers a missing or stale map. Local flags only switch quality routing on or off; after a weight change the peer keeps routing by its previously published profile until the new one is in the map. The quality graph contains only edges leaving capable peers. The last hop to a legacy peer is measured by the capable peer before it, so new-to-old paths are loss-aware end to end.
 
-Two kinds of destination keep legacy latency routing while the rest of the table uses quality: those reachable only through a legacy relay, and those where every quality path crosses more avoided relays than some legacy path (avoidance outranks quality). Each reports `missing-profile` with the first legacy relay on its path as the blocking peer.
+Two kinds of destination keep legacy latency routing while the rest of the table uses quality: those reachable only through a legacy relay, and those where every quality path crosses more avoided relays than some legacy path (avoidance outranks quality). Each reports the first legacy relay on its path as the blocking peer, with `missing-profile` or `unsupported-profile` depending on that relay.
+
+**Loop freedom with different weights:** The cost of an edge depends only on the shared map, never on who evaluates it. All peers therefore agree on every path's cost, and each next hop's remaining cost is exactly its predecessor's minus the edge just used. If peers priced whole paths with their own weights instead, two relays could each consider the other the cheaper way and bounce packets between them.
 
 **Loop freedom in a mixed network:** Under a common snapshot, if a peer has a quality path to a destination, so does its next hop, with a strictly lower remaining cost; both exclusions above preserve this. A packet that reaches a quality path therefore stays on one until delivery. Before that, all peers, old and new, follow the same strictly decreasing legacy latency cost.
 
-**Trade-offs:** A quality path wins even if a legacy relay offers a faster route, because deviating per destination would break the argument above. A new peer whose neighbors are all old therefore uses its direct links, however slow or lossy. Upgrade well-connected relays first.
+**Profile version:** Per-source pricing is profile version 2. Version 1 builds require uniform weights and use latency-first for every destination on a mismatch. A version 2 peer that counted such a peer as a quality relay could exchange packets with it in a loop. With the new version number both sides see the other's profile as unsupported: version 2 peers never use version 1 peers as transit, and version 1 peers route latency-first throughout, like legacy peers. This supersedes the earlier decision to stay at version 1 for partial rollouts.
+
+**Trade-offs:** A quality path wins even if a legacy relay offers a faster route, because deviating per destination would break the argument above. A new peer whose neighbors are all old therefore uses its direct links, however slow or lossy. Upgrade well-connected relays first; while versions 1 and 2 are mixed, the remaining version 1 peers lose quality routing altogether. Preferences are not end-to-end: a peer that wants to avoid a relay's lossy next link depends on that relay's own weights to make the link expensive. Published weights are trusted like published RTT and loss, so a peer can attract traffic by advertising low values.
 
 **Old-origin traffic:** It is not rewritten. Old peers choose their own first hop by legacy policy. A packet they mark latency-first uses the quality table once it reaches a capable peer; an unmarked one stays least-hop throughout.
 
@@ -127,6 +135,6 @@ Two kinds of destination keep legacy latency routing while the rest of the table
 - **Remote bottleneck:** In a diamond topology change only the remote second edge's loss. Verify digest, fetch, route rebuild and delivered next hop change without a peer membership or RTT change. Reverse asymmetry must not corrupt a known forward observation.
 - **Parallel tunnels:** Verify selection and reporting use the same connection. A single better evaluation must not switch the default; sustained improvement must. Check active bindings, new flows, closure and startup with no measured RTT.
 - **Stability and timing:** With controlled time, exercise alternating small changes, coalescing, RPC failure/retry, unchanged digests, stale-map fallback and recovery. Confirm no extra quality reports or probe increases with the feature off.
-- **Interoperability and safety:** Exercise an old center, legacy destinations and relays, randomized mixed meshes without loops, absent fields, mixed profiles, matching profiles after rollout, `p2p_only`, avoided and suppressed relays, direct fallback, existing forwarding limits, and unchanged liveness tokens. Verify consistent next hops after convergence and truthful latency/score diagnostics.
+- **Interoperability and safety:** Exercise an old center, legacy destinations and relays, randomized mixed meshes with different weights and without loops, absent fields, unsupported profiles, weight changes not yet in the map, `p2p_only`, avoided and suppressed relays, direct fallback, existing forwarding limits, and unchanged liveness tokens. Verify consistent next hops after convergence and truthful latency/score diagnostics.
 
 Before changing defaults, compare controlled loss and recovery runs against legacy latency-first using delivered traffic, path changes, probe overhead and convergence time. The coefficients and thresholds above are starting values, not measured optima.

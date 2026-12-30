@@ -1447,6 +1447,7 @@ fn format_route_quality_policy(quality: &RouteQuality) -> String {
         RouteQualityFallbackReason::StaleMap => "stale-map",
         RouteQualityFallbackReason::MissingProfile => "missing-profile",
         RouteQualityFallbackReason::UnsupportedProfile => "unsupported-profile",
+        // Only reported by older nodes, which require uniform weights.
         RouteQualityFallbackReason::MismatchedProfile => "mismatched-profile",
         RouteQualityFallbackReason::P2pOnly => "p2p-only",
         _ => "unspecified",

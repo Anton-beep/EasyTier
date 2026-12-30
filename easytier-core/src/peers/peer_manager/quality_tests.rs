@@ -58,6 +58,7 @@ struct PeerSpec {
     ip: Ipv4Addr,
     quality_first: bool,
     quality_loss_weight: u32,
+    quality_hop_penalty: u32,
     latency_first: bool,
     p2p_only: bool,
     avoid_relay_data: bool,
@@ -70,6 +71,7 @@ fn spec(seed: u8, ip: Ipv4Addr) -> PeerSpec {
         ip,
         quality_first: true,
         quality_loss_weight: 2,
+        quality_hop_penalty: 5,
         latency_first: false,
         p2p_only: false,
         avoid_relay_data: false,
@@ -187,7 +189,7 @@ async fn build_mesh(network_name: &str, specs: &[PeerSpec], edges: &[(usize, usi
         // protobuf-zero defaults) for every mesh peer.
         config.snapshot.flags.quality_first = peer_spec.quality_first;
         config.snapshot.flags.quality_loss_weight = peer_spec.quality_loss_weight;
-        config.snapshot.flags.quality_hop_penalty = 5;
+        config.snapshot.flags.quality_hop_penalty = peer_spec.quality_hop_penalty;
         config.snapshot.flags.latency_first = peer_spec.latency_first;
         config.snapshot.flags.p2p_only = peer_spec.p2p_only;
         config.foreign_context_default_flags.quality_loss_weight = 2;
@@ -736,7 +738,7 @@ async fn quality_delivery_triangle() {
     // Missing contributor: with a fresh center that never received
     // B's row, B counts as a legacy peer and must not relay, so the
     // lossy direct edge is the only quality path. Reporting B's
-    // matching profile makes it a relay again.
+    // profile makes it a relay again.
     let partial_server = PeerCenterServer::new();
     publish_fetch_apply(&mesh, &partial_server, &[1]).await;
     wait_weighted_next_hop(&mesh, 0, 2, 2, "missing-contributor triangle").await;
@@ -947,16 +949,15 @@ async fn quality_delivery_diamond() {
 
 #[tokio::test]
 async fn quality_delivery_fallback_slow_direct_selects_fast_relay() {
-    // Contributor C publishes a different profile: the whole weighted
-    // domain falls back to latency-first, never least-hop.
+    // A's own row never reached the center: A may not act on weights the
+    // others cannot see, so its whole weighted table falls back to
+    // latency-first, never least-hop.
     // The direct edge is slow (200 ms legacy) but lossy; the relay
     // edges are 25 ms each, so latency-first must pick the relay
     // while the least-hop table keeps naming the direct peer.
-    let mut specs = triangle_specs(true);
-    specs[2].quality_loss_weight = 3;
     let mut mesh = build_mesh(
         "quality-fallback-slow-direct",
-        &specs,
+        &triangle_specs(true),
         &[(0, 1), (0, 2), (1, 2)],
     )
     .await;
@@ -964,7 +965,7 @@ async fn quality_delivery_fallback_slow_direct_selects_fast_relay() {
     inject_symmetric(&mesh, 0, 1, 25, Some(0));
     inject_symmetric(&mesh, 1, 2, 25, Some(0));
 
-    publish_fetch_apply(&mesh, &mesh.server.clone(), &[]).await;
+    publish_fetch_apply(&mesh, &mesh.server.clone(), &[0]).await;
     wait_weighted_next_hop(&mesh, 0, 2, 1, "fallback slow-direct triangle").await;
     assert_eq!(
         mesh.peers[0]
@@ -979,9 +980,9 @@ async fn quality_delivery_fallback_slow_direct_selects_fast_relay() {
     assert_eq!(quality.policy, RouteQualityPolicy::LatencyFirst as i32);
     assert_eq!(
         quality.fallback_reason,
-        RouteQualityFallbackReason::MismatchedProfile as i32
+        RouteQualityFallbackReason::MissingProfile as i32
     );
-    assert_eq!(quality.blocking_peer_id, Some(mesh.peer_id(2)));
+    assert_eq!(quality.blocking_peer_id, Some(mesh.peer_id(0)));
     assert_eq!(quality.score, None);
 
     evict_end_to_end_session(&mesh, 0, 2);
@@ -998,6 +999,62 @@ async fn quality_delivery_fallback_slow_direct_selects_fast_relay() {
             observed.packet_type == PacketType::RelayHandshake as u8 && observed.latency_first
         }),
         "fallback relay handshake must transit weighted"
+    );
+
+    mesh.stop().await;
+}
+
+/// Three peers with three different profiles stay on quality routing and
+/// relay for each other. The weights are chosen so that A and B would
+/// bounce packets to C between them if each used its own for every link.
+#[tokio::test]
+async fn quality_delivery_relay_with_different_weights() {
+    let mut specs = triangle_specs(true);
+    (specs[0].quality_loss_weight, specs[0].quality_hop_penalty) = (6, 10);
+    (specs[1].quality_loss_weight, specs[1].quality_hop_penalty) = (3, 8);
+    let mut mesh = build_mesh(
+        "quality-different-weights",
+        &specs,
+        &[(0, 1), (0, 2), (1, 2)],
+    )
+    .await;
+    inject_symmetric(&mesh, 0, 2, 20, Some(400));
+    inject_symmetric(&mesh, 0, 1, 5, Some(0));
+    inject_symmetric(&mesh, 1, 2, 90, Some(0));
+
+    publish_fetch_apply(&mesh, &mesh.server.clone(), &[]).await;
+    // A->B 15 under A's weights + B->C 98 under B's beats A->C at 126.
+    // Latency-first would stay on the 20 ms direct edge.
+    for (src_idx, next_idx, score) in [(0, 1, 113), (1, 2, 98)] {
+        wait_weighted_next_hop(&mesh, src_idx, 2, next_idx, "different weights").await;
+        wait_route_quality(
+            &mesh,
+            src_idx,
+            2,
+            RouteQualityPolicy::Quality,
+            Some(score),
+            "different weights",
+        )
+        .await;
+    }
+
+    evict_end_to_end_session(&mesh, 0, 2);
+    clear_transits(&mesh);
+    send_delivered(&mut mesh, 0, 2, "different-weights-relayed").await;
+    let transit = transits_between(&mesh, 1, 0, 2);
+    assert!(
+        transit
+            .iter()
+            .any(|observed| observed.packet_type == PacketType::Data as u8
+                && observed.from_peer_id == mesh.peer_id(0)),
+        "B must carry A's data despite its different weights: {transit:?}"
+    );
+
+    clear_transits(&mesh);
+    send_delivered(&mut mesh, 1, 2, "different-weights-direct").await;
+    assert!(
+        transits_between(&mesh, 0, 1, 2).is_empty(),
+        "B's own traffic to C must not bounce through A"
     );
 
     mesh.stop().await;

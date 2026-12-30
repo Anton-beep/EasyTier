@@ -288,6 +288,8 @@ service TcpHolePunchRpc {
   rpc ExchangeMappedAddr(TcpHolePunchRequest) returns (TcpHolePunchResponse);
 }
 
+// Scoring weights of the publishing peer. They price that peer's own outgoing
+// links for every peer reading the map; peers may publish different values.
 message RoutingQualityProfile {
   uint32 version = 1;
   uint32 weight = 2;

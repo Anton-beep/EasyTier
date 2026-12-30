@@ -2060,7 +2060,7 @@ mod tests {
         assert_eq!(
             info.quality_profile,
             Some(crate::proto::peer_rpc::RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 2,
                 hop_penalty: 5,
             })

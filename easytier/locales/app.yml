@@ -151,11 +151,11 @@ core_clap:
     en: "quality-first mode, prefer reliable links over faster lossy ones, default is disabled"
     zh-CN: "质量优先模式，优先选择可靠链路而非更快但易丢包的链路，默认关闭"
   quality_loss_weight:
-    en: "quality-first loss weight (1-100), default is 2"
-    zh-CN: "质量优先丢包权重（1-100），默认是 2"
+    en: "quality-first loss weight (1-100), default is 2. Prices only this node's own outgoing links, for all nodes; it may differ between nodes. A higher value avoids this node's lossy links more strongly"
+    zh-CN: "质量优先丢包权重（1-100），默认是 2。仅用于计算本节点自身出向链路的成本，并对所有节点生效；各节点可以设置不同的值。值越大，越倾向于避开本节点的丢包链路"
   quality_hop_penalty:
-    en: "quality-first per-hop penalty in points (0-1000), default is 5"
-    zh-CN: "质量优先每跳惩罚点数（0-1000），默认是 5"
+    en: "quality-first per-hop penalty in points (0-1000), default is 5. Added to each of this node's own outgoing links, for all nodes; it may differ between nodes. A higher value makes other nodes avoid relaying through this node"
+    zh-CN: "质量优先每跳惩罚点数（0-1000），默认是 5。加到本节点自身的每条出向链路上，并对所有节点生效；各节点可以设置不同的值。值越大，其他节点越倾向于避免经本节点中继"
   exit_nodes:
     en: "exit nodes to forward all traffic to, a virtual ipv4 address, priority is determined by the order of the list"
     zh-CN: "转发所有流量的出口节点，虚拟IPv4地址，优先级由列表顺序决定"

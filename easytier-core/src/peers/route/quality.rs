@@ -3,12 +3,18 @@
 //! A quality edge score is `hop_penalty + tail_RTT_ms + loss_penalty` (see
 //! `QualityProfile::score`), where tail_RTT is the slowest-decile average of
 //! recent pongs and loss combines probe and round-trip transport estimates;
-//! points are not milliseconds or hops. Path costs are ordered
+//! points are not milliseconds or hops. Every edge is priced with the
+//! profile its source peer publishes in the shared peer-center map, never
+//! with the evaluating peer's own settings, so all peers holding that map
+//! compute the same cost for the same path. Path costs are ordered
 //! by `(avoid_count, total_points, hops, first_hop_id)` with saturating
 //! sums, and ordinary points are never encoded into the legacy avoidance
 //! sentinel.
 
-use std::{collections::BTreeSet, ops::Add};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Add,
+};
 
 use crate::{
     config::PeerId,
@@ -33,7 +39,8 @@ pub enum QualitySnapshotStatus {
 
 /// Effective quality-routing mode for one weighted rebuild, or for one
 /// destination: in an active domain, a destination reachable only
-/// through a legacy relay reports `MissingProfile` naming that relay.
+/// through a legacy relay reports why that relay cannot carry quality
+/// traffic (`MissingProfile` or `UnsupportedProfile`) and names it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum QualityMode {
     Disabled,
@@ -42,7 +49,6 @@ pub(crate) enum QualityMode {
     StaleMap,
     MissingProfile { blocking_peer_id: PeerId },
     UnsupportedProfile { blocking_peer_id: PeerId },
-    MismatchedProfile { blocking_peer_id: PeerId },
 }
 
 impl QualityMode {
@@ -53,8 +59,7 @@ impl QualityMode {
     pub(crate) fn blocking_peer_id(self) -> Option<PeerId> {
         match self {
             Self::MissingProfile { blocking_peer_id }
-            | Self::UnsupportedProfile { blocking_peer_id }
-            | Self::MismatchedProfile { blocking_peer_id } => Some(blocking_peer_id),
+            | Self::UnsupportedProfile { blocking_peer_id } => Some(blocking_peer_id),
             _ => None,
         }
     }
@@ -63,49 +68,54 @@ impl QualityMode {
 /// Quality-capable transit subgraph for one frozen snapshot.
 ///
 /// A quality path may transit only `capable` peers: those whose row in
-/// the shared map carries a profile equal to the local one. Legacy
-/// peers (no row or no profile) can still terminate a quality path,
-/// because the last hop is measured by the capable peer before them.
+/// the shared map carries a supported profile. Weights may differ from
+/// peer to peer. Legacy peers (no row, no profile or an unsupported one)
+/// can still terminate a quality path, because the last hop is measured
+/// and priced by the capable peer before them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct QualityDomain {
     pub mode: QualityMode,
-    /// Peers whose outgoing edges belong to the quality graph. Always
-    /// contains the local peer when `mode` is active, empty otherwise.
-    pub capable: BTreeSet<PeerId>,
-    /// Topology sources without a profile: destinations only, never
-    /// transit for a quality path. Empty unless `mode` is active.
-    pub legacy: BTreeSet<PeerId>,
+    /// Peers whose outgoing edges belong to the quality graph, with the
+    /// published profile that prices those edges. Always contains the
+    /// local peer when `mode` is active, empty otherwise.
+    pub capable: BTreeMap<PeerId, QualityProfile>,
+    /// Topology sources without a supported profile: destinations only,
+    /// never transit for a quality path. The value is the mode reported
+    /// by destinations that fall back because of that peer. Empty unless
+    /// `mode` is active.
+    pub legacy: BTreeMap<PeerId, QualityMode>,
 }
 
 impl QualityDomain {
     pub(crate) fn inactive(mode: QualityMode) -> Self {
         Self {
             mode,
-            capable: BTreeSet::new(),
-            legacy: BTreeSet::new(),
+            capable: BTreeMap::new(),
+            legacy: BTreeMap::new(),
         }
     }
 }
 
 /// Classifies every topology source of one frozen snapshot.
 ///
-/// A source without a profile runs legacy code (or has quality routing
-/// off) and is only excluded from transit. A source that does publish a
-/// profile acts as a quality relay under its own weights, so one that
-/// is unsupported or differs from the local profile still disables the
-/// whole domain, as does an absent or stripped local row: peers sharing
-/// this snapshot would otherwise not agree on who relays. The lowest
-/// blocking peer id is reported deterministically.
+/// A source publishing a supported profile relays quality traffic under
+/// its own weights. One without a profile runs legacy code (or has
+/// quality routing off), and one with an unsupported profile routes by
+/// rules this build does not know, so both are excluded from transit.
+/// The local peer is held to the same published row as everyone else
+/// sees, not to its flags: without a supported row the others do not
+/// treat it as a quality relay, so it must not act as one and the whole
+/// domain is disabled.
 pub(crate) fn evaluate_quality_domain(
-    local_profile: Option<QualityProfile>,
+    quality_first: bool,
     snapshot: Option<&MapSnapshot>,
     snapshot_status: QualitySnapshotStatus,
     my_peer_id: PeerId,
     source_ids: &BTreeSet<PeerId>,
 ) -> QualityDomain {
-    let Some(local_profile) = local_profile else {
+    if !quality_first {
         return QualityDomain::inactive(QualityMode::Disabled);
-    };
+    }
     let Some(snapshot) = snapshot else {
         return QualityDomain::inactive(match snapshot_status {
             QualitySnapshotStatus::Stale => QualityMode::StaleMap,
@@ -114,32 +124,28 @@ pub(crate) fn evaluate_quality_domain(
     };
     let mut sources = source_ids.clone();
     sources.insert(my_peer_id);
-    let (mut capable, mut legacy) = (BTreeSet::new(), BTreeSet::new());
+    let (mut capable, mut legacy) = (BTreeMap::new(), BTreeMap::new());
     for src in sources {
         let wire = snapshot
             .map()
             .get(&src)
             .and_then(|row| row.quality_profile.as_ref());
-        let blocking = match wire.map(QualityProfile::from_wire_profile) {
-            None if src == my_peer_id => QualityMode::MissingProfile {
-                blocking_peer_id: src,
-            },
-            None => {
-                legacy.insert(src);
+        let reason = match wire.map(QualityProfile::from_wire_profile) {
+            Some(Some(profile)) => {
+                capable.insert(src, profile);
                 continue;
             }
             Some(None) => QualityMode::UnsupportedProfile {
                 blocking_peer_id: src,
             },
-            Some(Some(profile)) if profile != local_profile => QualityMode::MismatchedProfile {
+            None => QualityMode::MissingProfile {
                 blocking_peer_id: src,
             },
-            Some(Some(_)) => {
-                capable.insert(src);
-                continue;
-            }
         };
-        return QualityDomain::inactive(blocking);
+        if src == my_peer_id {
+            return QualityDomain::inactive(reason);
+        }
+        legacy.insert(src, reason);
     }
     QualityDomain {
         mode: QualityMode::Active,
@@ -194,6 +200,8 @@ fn usable_sample(info: &DirectConnectedPeerInfo) -> Option<(u32, u32, Option<u32
 /// reverse loss alone. Only when the forward entry is absent is the
 /// complete reverse sample (valid RTT and known loss) used. Without a
 /// usable observation the edge costs `500 ms + H` and is estimated.
+/// `profile` is the source's published profile in every case, including
+/// when the sample comes from the destination's row.
 pub(crate) fn quality_edge_observation(
     profile: QualityProfile,
     snapshot: &MapSnapshot,

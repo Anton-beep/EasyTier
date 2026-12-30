@@ -3,8 +3,12 @@ use std::collections::VecDeque;
 use easytier_proto::{common::Flags, peer_rpc::RoutingQualityProfile};
 
 /// Wire version of [`RoutingQualityProfile`] published with quality reports.
-/// Kept at 1 so partially upgraded quality-first domains keep routing.
-pub(crate) const ROUTING_QUALITY_PROFILE_VERSION: u32 = 1;
+/// Version 2 prices each edge with its source peer's published weights.
+/// Version 1 builds require uniform weights and drop to latency-first for
+/// every destination on a mismatch. If the two counted each other as quality
+/// relays, a packet could bounce between a quality-routing and a
+/// latency-routing peer, so each must see the other's profile as unsupported.
+pub(crate) const ROUTING_QUALITY_PROFILE_VERSION: u32 = 2;
 
 /// Minimum completed attempts before probe loss is reported instead of unknown.
 pub(crate) const MIN_PROBE_ATTEMPTS_FOR_LOSS: u32 = 20;
@@ -40,7 +44,9 @@ pub(crate) fn stall_probe_threshold_us(avg_rtt_us: u64) -> u64 {
     STALL_PROBE_RTT_US.max(avg_rtt_us.saturating_mul(STALL_PROBE_RTT_MULTIPLE))
 }
 
-/// Scoring profile for quality-first routing, resolved from instance flags.
+/// Scoring profile for quality-first routing, resolved from instance flags
+/// or decoded from a peer's published row. It prices only the outgoing links
+/// of the peer that owns it; peers of one network may use different values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct QualityProfile {
     pub weight: u32,
@@ -289,7 +295,7 @@ mod tests {
         assert_eq!(
             wire,
             RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 2,
                 hop_penalty: 5,
             }
@@ -299,12 +305,12 @@ mod tests {
         // Boundary values of the validated ranges round-trip.
         for wire in [
             RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 1,
                 hop_penalty: 0,
             },
             RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 100,
                 hop_penalty: 1000,
             },
@@ -326,7 +332,7 @@ mod tests {
                 hop_penalty: 5,
             },
             RoutingQualityProfile {
-                version: 2,
+                version: 1,
                 weight: 2,
                 hop_penalty: 5,
             },
@@ -336,17 +342,17 @@ mod tests {
                 hop_penalty: 5,
             },
             RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 0,
                 hop_penalty: 5,
             },
             RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 101,
                 hop_penalty: 5,
             },
             RoutingQualityProfile {
-                version: 1,
+                version: 2,
                 weight: 2,
                 hop_penalty: 1001,
             },
